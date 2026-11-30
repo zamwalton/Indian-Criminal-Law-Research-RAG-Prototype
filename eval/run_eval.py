@@ -1,0 +1,77 @@
+"""Small retrieval evaluation runner. Uses the app's retrieval module, not a legal accuracy test."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.retrieval import apply_confidence_gate, create_retriever
+
+
+def load_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--chunks", type=Path, default=Path("data/processed/gold_chunks.jsonl"))
+    parser.add_argument("--questions", type=Path, default=Path("eval/questions.jsonl"))
+    parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument(
+        "--retrieval-mode",
+        choices=("auto", "lexical", "embeddings", "pgvector"),
+        default="auto",
+        help="Select the local retrieval backend. pgvector requires the local database to be running.",
+    )
+    args = parser.parse_args()
+    chunks, questions = load_jsonl(args.chunks), load_jsonl(args.questions)
+    retriever = create_retriever(chunks, mode=args.retrieval_mode)
+    hits = 0
+    section_hits = 0
+    section_relevant = 0
+    abstention_cases = 0
+    abstention_correct = 0
+    for row in questions:
+        results = retriever.search(row["question"], args.top_k)
+        accepted = apply_confidence_gate(results, retriever.backend)
+        expected = set(row.get("expected_source_document_ids", []))
+        found = {str(item.get("source_document_id", "")) for item in results}
+        if expected and expected & found:
+            hits += 1
+        expected_sections = {str(section) for section in row.get("expected_section_numbers", [])}
+        expected_section_pairs = {
+            (str(source_id), section)
+            for source_id in expected
+            for section in expected_sections
+        }
+        found_section_pairs = {
+            (str(item.get("source_document_id", "")), str(item.get("section_number", "")))
+            for item in results
+        }
+        if expected_sections:
+            section_relevant += 1
+            if expected_section_pairs & found_section_pairs:
+                section_hits += 1
+        if row.get("expect_abstention"):
+            abstention_cases += 1
+            if not accepted:
+                abstention_correct += 1
+    relevant = sum(bool(row.get("expected_source_document_ids")) for row in questions)
+    print(json.dumps({
+        "questions": len(questions),
+        "retrieval_backend": retriever.backend,
+        "recall_at_k": hits / relevant if relevant else None,
+        "section_hit_at_k": section_hits / section_relevant if section_relevant else None,
+        "confidence_gate_abstention_rate_for_expected_abstentions": abstention_correct / abstention_cases if abstention_cases else None,
+        "note": "A retrieval evaluation only; human review is required for citation support and answer correctness.",
+    }, indent=2))
+
+
+if __name__ == "__main__":
+    main()

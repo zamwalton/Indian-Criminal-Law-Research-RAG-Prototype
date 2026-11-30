@@ -1,0 +1,8 @@
+{
+  "questions": 20,
+  "retrieval_backend": "embeddings",
+  "recall_at_k": 1.0,
+  "section_hit_at_k": 1.0,
+  "confidence_gate_abstention_rate_for_expected_abstentions": 1.0,
+  "note": "A retrieval evaluation only; human review is required for citation support and answer correctness."
+}

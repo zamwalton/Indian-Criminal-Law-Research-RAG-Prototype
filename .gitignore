@@ -1,0 +1,22 @@
+# Source corpus and derived/private artifacts
+data/raw/**
+!data/raw/.gitkeep
+data/processed/**
+!data/processed/.gitkeep
+data/index/**
+*.faiss
+*.sqlite3
+
+# Local environments and secrets
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.env
+.streamlit/secrets.toml
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

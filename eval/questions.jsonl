@@ -1,0 +1,20 @@
+{"question":"What does BNS section 2 say the word “child” means?","expected_source_document_ids":["bns-2023"],"expect_abstention":false}
+{"question":"According to Section 1 of the Bharatiya Nyaya Sanhita (BNS), 2023, when did the Act come into force, and what does the section specify about its commencement?","expected_source_document_ids":["bns-2023"],"expect_abstention":false}
+{"question":"What are the latest income tax slab rates under India's Income-tax Act for financial year 2026-27?","expected_source_document_ids":[],"expect_abstention":true}
+{"question":"A person threatens another person over a phone call. Which BNS provision may apply?","expected_source_document_ids":["bns-2023"],"expected_section_numbers":["351"],"expect_abstention":false}
+{"question":"What does BNS section 303 require for an act to constitute theft?","expected_source_document_ids":["bns-2023"],"expected_section_numbers":["303"],"expect_abstention":false}
+{"question":"Under BNS section 115(1), when does a person voluntarily cause hurt?","expected_source_document_ids":["bns-2023"],"expected_section_numbers":["115"],"expect_abstention":false}
+{"question":"What punishment does BNS section 103(1) prescribe for murder?","expected_source_document_ids":["bns-2023"],"expected_section_numbers":["103"],"expect_abstention":false}
+{"question":"What kind of agreement constitutes criminal conspiracy under BNS section 61(1)?","expected_source_document_ids":["bns-2023"],"expected_section_numbers":["61"],"expect_abstention":false}
+{"question":"Under BNSS section 35, in what circumstances may a police officer arrest a person without a warrant?","expected_source_document_ids":["bnss-2023"],"expected_section_numbers":["35"],"expect_abstention":false}
+{"question":"How may information about a cognizable offence be given under BNSS section 173?","expected_source_document_ids":["bnss-2023"],"expected_section_numbers":["173"],"expect_abstention":false}
+{"question":"Which BNSS provision allows a Magistrate to record a confession or statement during an investigation?","expected_source_document_ids":["bnss-2023"],"expected_section_numbers":["183"],"expect_abstention":false}
+{"question":"What general detention threshold does BNSS section 479 set for release of an undertrial on bail?","expected_source_document_ids":["bnss-2023"],"expected_section_numbers":["479"],"expect_abstention":false}
+{"question":"When may a confession be irrelevant because of inducement, threat, coercion, or promise under BSA section 22?","expected_source_document_ids":["bsa-2023"],"expected_section_numbers":["22"],"expect_abstention":false}
+{"question":"Can a confession made to a police officer be proved against an accused under BSA section 23?","expected_source_document_ids":["bsa-2023"],"expected_section_numbers":["23"],"expect_abstention":false}
+{"question":"What does BSA section 39 provide about the relevance of expert opinions?","expected_source_document_ids":["bsa-2023"],"expected_section_numbers":["39"],"expect_abstention":false}
+{"question":"What is primary evidence under BSA section 57?","expected_source_document_ids":["bsa-2023"],"expected_section_numbers":["57"],"expect_abstention":false}
+{"question":"What does BSA section 63 address about the admissibility of electronic records?","expected_source_document_ids":["bsa-2023"],"expected_section_numbers":["63"],"expect_abstention":false}
+{"question":"What GST rate applies to restaurant services under the Central Goods and Services Tax Act?","expected_source_document_ids":[],"expect_abstention":true}
+{"question":"What deduction is available under section 80C of the Income-tax Act, 1961?","expected_source_document_ids":[],"expect_abstention":true}
+{"question":"What speed limit applies on Indian highways under the Motor Vehicles Act?","expected_source_document_ids":[],"expect_abstention":true}
