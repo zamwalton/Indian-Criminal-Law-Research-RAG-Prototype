@@ -145,9 +145,9 @@ class RetrievalService:
         if retrieval.scope_warning:
             return AnswerResult(text=None)
         if not retrieval.accepted_chunks:
-            return AnswerResult(text=evidence_only_answer(query, []))
+            return AnswerResult(text=evidence_only_answer([]))
         if not generate:
-            return AnswerResult(text=evidence_only_answer(query, retrieval.accepted_chunks))
+            return AnswerResult(text=evidence_only_answer(retrieval.accepted_chunks))
         try:
             return AnswerResult(
                 text=ask_ollama(query, retrieval.accepted_chunks, model=model),

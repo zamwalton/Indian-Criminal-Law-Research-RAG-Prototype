@@ -98,13 +98,18 @@ def make_chunks(document: dict[str, Any], target_words: int = 550) -> list[dict[
         index = len(chunks)
         chunk_id = f"{document['source_document_id']}:{index:04d}"
         chunk = {key: value for key, value in document.items() if key != "text"}
-        section_match = re.match(r"(?:Section\s+)?(?P<number>\d+[A-Z]?)\b", headings[0], re.IGNORECASE)
+        section_match = re.match(
+            r"(?:Section\s+)?(?P<number>\d+[A-Z]?)\b", headings[0], re.IGNORECASE
+        )
+        section_number = ""
+        if document_type == "statute":
+            section_number = section_match.group("number") if section_match else headings[0]
         chunk.update(
             {
                 "chunk_id": chunk_id,
                 "chunk_index": index,
                 "heading": " | ".join(headings),
-                "section_number": section_match.group("number") if document_type == "statute" and section_match else (headings[0] if document_type == "statute" else ""),
+                "section_number": section_number,
                 "text": body,
                 "word_count": len(body.split()),
                 "chunker_version": "legal-units-v2",
@@ -122,7 +127,7 @@ def make_chunks(document: dict[str, Any], target_words: int = 550) -> list[dict[
 
     for unit in units:
         unit_words = len(unit[1].split())
-        # Keep one complete statutory unit together even when it exceeds target.
+        # Keep each complete paragraph unit together even when it exceeds the target.
         if pending and pending_words + unit_words > target_words:
             emit(pending)
             pending, pending_words = [], 0
@@ -197,7 +202,10 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
     if not args.manifest.exists():
-        raise SystemExit(f"Manifest not found: {args.manifest}. Copy data/manifest.example.csv to data/manifest.csv and add source files.")
+        raise SystemExit(
+            f"Manifest not found: {args.manifest}. Copy data/manifest.example.csv "
+            "to data/manifest.csv and add source files."
+        )
     counts = build(args.manifest, args.output)
     print(json.dumps(counts, indent=2))
 

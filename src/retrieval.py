@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import math
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -220,6 +220,8 @@ def query_scope_warning(query: str, chunks: list[dict[str, Any]]) -> str | None:
 
 
 class Retriever:
+    """Low-level lexical or dense search; use RetrievalService for scope and confidence checks."""
+
     MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
     DEFAULT_FAISS_CACHE_DIR = Path(__file__).resolve().parents[1] / "data" / "index" / "faiss"
 
@@ -364,8 +366,6 @@ class Retriever:
     ) -> list[dict[str, Any]]:
         if not query.strip() or not self.chunks:
             return []
-        if query_scope_warning(query, self.chunks):
-            return []
         query_source_ids = explicit_source_document_ids(query, self.chunks)
         if source_document_ids and query_source_ids:
             selected_source_ids = source_document_ids & query_source_ids
@@ -401,7 +401,7 @@ class Retriever:
 
 
 class PgVectorRetriever:
-    """Sentence-transformer retrieval backed by persistent local pgvector storage."""
+    """Low-level pgvector search; use RetrievalService for scope and confidence checks."""
 
     MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
     DIMENSIONS = 384
@@ -510,7 +510,7 @@ class PgVectorRetriever:
         top_k: int = 5,
         source_document_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
-        if not query.strip() or not self.chunks or query_scope_warning(query, self.chunks):
+        if not query.strip() or not self.chunks:
             return []
         query_source_ids = explicit_source_document_ids(query, self.chunks)
         if source_document_ids and query_source_ids:

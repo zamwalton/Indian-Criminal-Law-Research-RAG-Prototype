@@ -29,7 +29,7 @@ def list_ollama_models(
     )
 
 
-def evidence_only_answer(question: str, results: list[dict[str, Any]]) -> str:
+def evidence_only_answer(results: list[dict[str, Any]]) -> str:
     if not results:
         return "I could not find supporting material in this prototype's indexed corpus. Please consult the official sources directly."
     return "I found potentially relevant source passages. Review the cited text below; this mode does not synthesize a legal conclusion."
@@ -43,7 +43,7 @@ def ask_ollama(
     timeout: int = 90,
 ) -> str:
     if not results:
-        return evidence_only_answer(question, results)
+        return evidence_only_answer(results)
     evidence_parts = []
     for i, row in enumerate(results, start=1):
         cite = row.get("official_title") or row.get("title") or row.get("source_document_id") or "Source"
@@ -73,7 +73,7 @@ Evidence:
             output = json.loads(response.read().decode("utf-8"))
         answer = str(output.get("response", "")).strip()
         if not answer:
-            return evidence_only_answer(question, results)
+            return evidence_only_answer(results)
         cited_ids = set(re.findall(r"\[E(\d+)\]", answer))
         valid_ids = {str(i) for i in range(1, len(results) + 1)}
         if not cited_ids or not cited_ids.issubset(valid_ids):

@@ -11,6 +11,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+DEFAULT_CHUNKS = PROJECT_ROOT / "data" / "processed" / "gold_chunks.jsonl"
+DEFAULT_QUESTIONS = PROJECT_ROOT / "eval" / "questions.jsonl"
+
 from src.retrieval_service import RetrievalService
 
 
@@ -20,8 +23,8 @@ def load_jsonl(path: Path) -> list[dict]:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--chunks", type=Path, default=Path("data/processed/gold_chunks.jsonl"))
-    parser.add_argument("--questions", type=Path, default=Path("eval/questions.jsonl"))
+    parser.add_argument("--chunks", type=Path, default=DEFAULT_CHUNKS)
+    parser.add_argument("--questions", type=Path, default=DEFAULT_QUESTIONS)
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument(
         "--retrieval-mode",
@@ -30,6 +33,8 @@ def main() -> None:
         help="Hybrid uses PostgreSQL vector and full-text search. Legacy modes are for development comparisons.",
     )
     args = parser.parse_args()
+    if args.top_k < 1:
+        parser.error("--top-k must be positive.")
     chunks, questions = load_jsonl(args.chunks), load_jsonl(args.questions)
     service = RetrievalService(chunks, mode=args.retrieval_mode)
     hits = 0

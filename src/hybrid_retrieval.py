@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any, Sequence
 
-from .retrieval import PgVectorRetriever, explicit_source_document_ids, query_scope_warning
+from .retrieval import PgVectorRetriever, explicit_source_document_ids
 
 
 def reciprocal_rank_fusion(
@@ -59,7 +59,7 @@ def _positive_int_setting(name: str, default: int, minimum: int = 1, maximum: in
 
 
 class HybridPgVectorRetriever(PgVectorRetriever):
-    """Retrieve from PostgreSQL vectors and full-text search, then fuse and optionally rerank."""
+    """Low-level hybrid search; use RetrievalService for scope and confidence checks."""
 
     def __init__(self, chunks: list[dict[str, Any]], dsn: str | None = None) -> None:
         """Load the shared PostgreSQL corpus and apply hybrid search configuration."""
@@ -91,7 +91,7 @@ class HybridPgVectorRetriever(PgVectorRetriever):
         """Run dense and full-text SQL retrieval, fuse the ranks, and optionally rerank."""
         if top_k < 1:
             raise ValueError("top_k must be a positive integer.")
-        if not query.strip() or not self.chunks or query_scope_warning(query, self.chunks):
+        if not query.strip() or not self.chunks:
             return []
 
         selected_source_ids = resolve_source_filter(query, self.chunks, source_document_ids)
