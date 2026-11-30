@@ -109,6 +109,108 @@ class RetrievalServiceTests(unittest.TestCase):
         self.assertEqual(result.gate_decision, "abstain")
         self.assertEqual(retriever.search_calls, 0)
 
+    def test_historical_code_aliases_abstain_without_search(self) -> None:
+        """Recognize IPC and CrPC abbreviations absent from the supplied corpus."""
+        for query in (
+            "What does IPC section 302 prescribe?",
+            "Under CrPC section 41, when may police arrest without a warrant?",
+        ):
+            with self.subTest(query=query):
+                retriever = FakeRetriever(self.chunks)
+                service = RetrievalService(self.chunks, mode="embeddings", retriever=retriever)
+
+                result = service.retrieve(query)
+
+                self.assertIsNotNone(result.scope_warning)
+                self.assertEqual(result.accepted_chunks, [])
+                self.assertEqual(retriever.search_calls, 0)
+
+    def test_case_law_queries_abstain_when_corpus_has_only_statutes(self) -> None:
+        """Do not retrieve statute sections as substitutes for absent court decisions."""
+        queries = (
+            "What recent Supreme Court rulings interpret BNS section 304?",
+            "What is the current Supreme Court position on BNSS section 479?",
+            "How have recent courts applied BSA section 63?",
+        )
+        for query in queries:
+            with self.subTest(query=query):
+                retriever = FakeRetriever(self.chunks)
+                service = RetrievalService(self.chunks, mode="embeddings", retriever=retriever)
+
+                result = service.retrieve(query)
+
+                self.assertIsNotNone(result.scope_warning)
+                self.assertEqual(retriever.search_calls, 0)
+
+    def test_amendment_status_question_abstains_without_updated_source(self) -> None:
+        """Require an amended or consolidated version before answering status questions."""
+        retriever = FakeRetriever(self.chunks)
+        service = RetrievalService(self.chunks, mode="embeddings", retriever=retriever)
+
+        result = service.retrieve("Have later amendments changed the current status of BNS section 106(2)?")
+
+        self.assertIsNotNone(result.scope_warning)
+        self.assertEqual(retriever.search_calls, 0)
+
+    def test_state_notification_question_abstains_without_notification_source(self) -> None:
+        """Do not substitute a central statute section for an absent state notification."""
+        retriever = FakeRetriever(self.chunks)
+        service = RetrievalService(self.chunks, mode="embeddings", retriever=retriever)
+
+        result = service.retrieve("What state-specific Maharashtra notification modifies BNSS arrest procedure?")
+
+        self.assertIsNotNone(result.scope_warning)
+        self.assertEqual(retriever.search_calls, 0)
+
+    def test_scope_guard_allows_case_law_when_judgment_is_indexed(self) -> None:
+        """Use judgment retrieval when the corpus actually contains judgment records."""
+        judgment_chunks = self.chunks + [
+            {
+                "chunk_id": "case-para-1",
+                "source_document_id": "sc-judgment-2026",
+                "official_title": "Supreme Court judgment",
+                "document_type": "judgment",
+                "text": "A fictional test judgment passage.",
+            }
+        ]
+        retriever = FakeRetriever(judgment_chunks)
+        service = RetrievalService(judgment_chunks, mode="embeddings", retriever=retriever)
+
+        result = service.retrieve("What recent Supreme Court rulings interpret BNS section 304?")
+
+        self.assertIsNone(result.scope_warning)
+        self.assertEqual(retriever.search_calls, 1)
+
+    def test_scope_guard_allows_amendment_status_with_updated_source_metadata(self) -> None:
+        """Permit status checks when a source explicitly records its amended version."""
+        updated_chunks = [dict(row, source_version="Consolidated as amended through 2026") for row in self.chunks]
+        retriever = FakeRetriever(updated_chunks)
+        service = RetrievalService(updated_chunks, mode="embeddings", retriever=retriever)
+
+        result = service.retrieve("Have later amendments changed the current status of BNS section 106(2)?")
+
+        self.assertIsNone(result.scope_warning)
+        self.assertEqual(retriever.search_calls, 1)
+
+    def test_scope_guard_allows_notification_when_notification_source_is_indexed(self) -> None:
+        """Permit notification questions when a notification record is in the corpus."""
+        notification_chunks = self.chunks + [
+            {
+                "chunk_id": "mh-notification-1",
+                "source_document_id": "mh-notification-2026",
+                "official_title": "Maharashtra Gazette Notification 2026",
+                "document_type": "notification",
+                "text": "A fictional test notification passage.",
+            }
+        ]
+        retriever = FakeRetriever(notification_chunks)
+        service = RetrievalService(notification_chunks, mode="embeddings", retriever=retriever)
+
+        result = service.retrieve("What state-specific Maharashtra notification modifies arrest procedure?")
+
+        self.assertIsNone(result.scope_warning)
+        self.assertEqual(retriever.search_calls, 1)
+
     def test_unknown_filter_is_rejected(self) -> None:
         """Fail clearly when a caller supplies a filter that is not implemented."""
         service = RetrievalService(self.chunks, mode="embeddings", retriever=FakeRetriever(self.chunks))

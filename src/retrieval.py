@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 TOKEN_RE = re.compile(r"[\w]+", re.UNICODE)
 LOGGER = logging.getLogger(__name__)
+CONFIDENCE_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "confidence_thresholds.json"
 LAW_ENDINGS = {"act", "code", "sanhita", "adhiniyam"}
 GENERIC_LAW_WORDS = {"a", "an", "the", "this", "that", "said", "relevant", "applicable", "new", "old"}
 LAW_REFERENCE_BOUNDARIES = {
@@ -48,6 +49,29 @@ LAW_SOURCE_ALIASES = {
 INCOME_TAX_TOPIC_RE = re.compile(
     r"\b(?:income[\s-]*tax|tax\s+(?:slabs?|brackets?|rates?))\b", re.IGNORECASE
 )
+UNSUPPORTED_CRIMINAL_LAW_ALIASES = {
+    "Indian Penal Code": ("ipc", "indian penal code"),
+    "Code of Criminal Procedure": ("crpc", "code of criminal procedure"),
+}
+CASE_LAW_REQUEST_RE = re.compile(
+    r"\b(?:supreme\s+court|high\s+court|case[\s-]?law|judg(?:ment|ements)|rulings?|"
+    r"(?:recent|latest)\s+courts?|courts?\s+(?:have\s+)?(?:applied|interpreted|held|ruled))\b",
+    re.IGNORECASE,
+)
+AMENDMENT_STATUS_REQUEST_RE = re.compile(
+    r"\b(?:(?:(?:later|subsequent|recent|latest)\s+)?amendments?\s+"
+    r"(?:changed|change|affected|affect|modified|modify)|"
+    r"(?:later|subsequent|recent|latest)\s+amendments?|"
+    r"current\s+(?:legal\s+)?status|latest\s+status|as\s+of\s+(?:today|now)|still\s+in\s+force)\b",
+    re.IGNORECASE,
+)
+STATE_NOTIFICATION_REQUEST_RE = re.compile(
+    r"\b(?:notifications?|state[\s-]+specific|state[\s-]+government|state[\s-]+level)\b",
+    re.IGNORECASE,
+)
+CASE_LAW_DOCUMENT_TYPES = {"case", "case-law", "case_law", "court_decision", "judgment", "judgement"}
+NOTIFICATION_DOCUMENT_TYPES = {"gazette_notification", "notification"}
+AMENDMENT_METADATA_RE = re.compile(r"\b(?:amendments?|amended|consolidated|updated)\b", re.IGNORECASE)
 
 
 def tokenize(text: str) -> list[str]:
@@ -100,13 +124,35 @@ def query_scope_warning(query: str, chunks: list[dict[str, Any]]) -> str | None:
     """Reject explicit references to laws/topics the indexed corpus does not cover."""
     tokens = tokenize(query)
     supported_names = set(SUPPORTED_LAW_ALIASES)
+    corpus_descriptors: list[str] = []
+    has_case_law = False
+    has_amendment_metadata = False
+    has_notification_source = False
     for chunk in chunks:
         title = str(chunk.get("official_title") or chunk.get("title") or "")
         title_tokens = tokenize(title)
         if title_tokens:
             supported_names.add(normalize_law_name(title_tokens))
+        corpus_descriptors.extend(
+            str(chunk.get(key) or "")
+            for key in ("source_document_id", "official_title", "title", "source_version")
+        )
+        document_type = str(chunk.get("document_type") or "").strip().casefold().replace(" ", "_")
+        has_case_law = has_case_law or document_type in CASE_LAW_DOCUMENT_TYPES
+        has_notification_source = has_notification_source or document_type in NOTIFICATION_DOCUMENT_TYPES
+        has_notification_source = has_notification_source or bool(
+            re.search(r"\bnotification\b", " ".join(
+                str(chunk.get(key) or "") for key in ("official_title", "title", "source_version")
+            ), re.IGNORECASE)
+        )
+        has_amendment_metadata = has_amendment_metadata or bool(
+            AMENDMENT_METADATA_RE.search(" ".join(
+                str(chunk.get(key) or "") for key in ("official_title", "title", "source_version")
+            ))
+        )
 
     normalized_query = " ".join(tokens)
+    normalized_corpus_descriptors = " ".join(tokenize(" ".join(corpus_descriptors)))
     mentions_supported_law = any(
         re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", normalized_query)
         for alias in ("bns", "bnss", "bsa")
@@ -120,6 +166,35 @@ def query_scope_warning(query: str, chunks: list[dict[str, Any]]) -> str | None:
         return (
             "This question is about income-tax rates, but this corpus contains criminal-law "
             "statutes only (BNS, BNSS, and BSA). No passages were returned."
+        )
+
+    for law_name, aliases in UNSUPPORTED_CRIMINAL_LAW_ALIASES.items():
+        if any(re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", normalized_query) for alias in aliases):
+            if not any(
+                re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", normalized_corpus_descriptors)
+                for alias in aliases
+            ):
+                return (
+                    f"The question refers to the {law_name}, which is not in this corpus. "
+                    "The indexed collection covers the BNS, BNSS, and BSA only."
+                )
+
+    if CASE_LAW_REQUEST_RE.search(query) and not has_case_law:
+        return (
+            "This question asks for case law or a court's position, but the corpus contains no "
+            "judgments. No passages were returned."
+        )
+
+    if AMENDMENT_STATUS_REQUEST_RE.search(query) and not has_amendment_metadata:
+        return (
+            "This question asks about amendments or current legal status, but the corpus does "
+            "not identify an amended or consolidated source version. No passages were returned."
+        )
+
+    if STATE_NOTIFICATION_REQUEST_RE.search(query) and not has_notification_source:
+        return (
+            "This question asks about a notification, but the corpus contains no notification "
+            "sources. No passages were returned."
         )
 
     unsupported_refs: list[str] = []
@@ -503,7 +578,21 @@ def apply_confidence_gate(results: list[dict[str, Any]], backend: str) -> list[d
 
 
 def confidence_gate_threshold(backend: str) -> float:
-    """Return the existing confidence-gate threshold for a retrieval backend."""
+    """Return a calibrated file threshold when present, otherwise the provisional default."""
+    if CONFIDENCE_CONFIG_PATH.is_file():
+        try:
+            config = json.loads(CONFIDENCE_CONFIG_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Could not read confidence gate config at {CONFIDENCE_CONFIG_PATH}: {exc}") from exc
+        if not isinstance(config, dict):
+            raise RuntimeError(f"Confidence gate config at {CONFIDENCE_CONFIG_PATH} must be a JSON object.")
+        if config.get("retrieval_mode") == backend:
+            threshold = config.get("threshold")
+            if config.get("status") != "calibrated":
+                raise RuntimeError(f"Confidence gate config for {backend} is not marked calibrated.")
+            if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 <= threshold <= 1:
+                raise RuntimeError(f"Confidence gate threshold for {backend} must be between 0 and 1.")
+            return float(threshold)
     if backend == "hybrid":
         return 0.30
     return 0.60 if backend in {"embeddings", "pgvector"} else 0.02
