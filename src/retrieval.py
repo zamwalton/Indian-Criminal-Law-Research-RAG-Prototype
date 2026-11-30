@@ -13,6 +13,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from .postgres_store import PostgresStore, corpus_fingerprint
+
 
 TOKEN_RE = re.compile(r"[\w]+", re.UNICODE)
 LOGGER = logging.getLogger(__name__)
@@ -325,10 +327,9 @@ class PgVectorRetriever:
 
     MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
     DIMENSIONS = 384
-    TABLE_NAME = "lawrag_chunks"
-    STATE_TABLE_NAME = "lawrag_index_state"
+    TABLE_NAME = "chunks"
     INDEX_NAME = "default"
-    DEFAULT_DSN = "postgresql://lawrag:lawrag-local@127.0.0.1:5432/lawrag"
+    DEFAULT_DSN = PostgresStore.DEFAULT_DSN
 
     def __init__(self, chunks: list[dict[str, Any]], dsn: str | None = None) -> None:
         self.chunks = [row for row in chunks if str(row.get("text", "")).strip()]
@@ -337,18 +338,20 @@ class PgVectorRetriever:
         self.backend = "pgvector"
         self.fallback_reason: str | None = None
         self.index_cache_hit = False
+        self.index_write_stats: dict[str, int] = {
+            "documents_upserted": 0,
+            "chunks_upserted": 0,
+            "stale_chunks_removed": 0,
+        }
         self.dsn = dsn or os.environ.get("PGVECTOR_DSN", self.DEFAULT_DSN)
 
         try:
-            import psycopg
             from pgvector.psycopg import register_vector
             from pgvector import Vector
-            from psycopg.types.json import Jsonb
 
-            self._psycopg = psycopg
             self._register_vector = register_vector
             self._Vector = Vector
-            self._Jsonb = Jsonb
+            self.store = PostgresStore(self.dsn)
         except ImportError as exc:
             raise RuntimeError(
                 "pgvector mode needs its optional packages. Install them with "
@@ -358,11 +361,11 @@ class PgVectorRetriever:
             raise RuntimeError(f"Could not load pgvector's Python packages: {exc}") from exc
 
         try:
-            self._ensure_schema()
+            self.store.migrate()
         except Exception as exc:
             raise RuntimeError(
-                "Could not initialize pgvector. Confirm PostgreSQL is running, PGVECTOR_DSN is correct, "
-                "and the server has the pgvector extension installed. "
+                "Could not initialize the PostgreSQL corpus schema. Confirm PostgreSQL is running, "
+                "PGVECTOR_DSN is correct, and the server has pgvector installed. "
                 f"Details: {exc}"
             ) from exc
 
@@ -392,59 +395,20 @@ class PgVectorRetriever:
         except Exception as exc:
             raise RuntimeError(f"Could not build or load the pgvector corpus index: {exc}") from exc
 
-    def _connect(self):
-        return self._psycopg.connect(self.dsn)
-
-    def _ensure_schema(self) -> None:
-        with self._connect() as connection:
-            connection.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            self._register_vector(connection)
-            connection.execute(
-                f"""CREATE TABLE IF NOT EXISTS {self.TABLE_NAME} (
-                    chunk_id text PRIMARY KEY,
-                    source_document_id text NOT NULL DEFAULT '',
-                    payload jsonb NOT NULL,
-                    embedding vector({self.DIMENSIONS}) NOT NULL
-                )"""
-            )
-            connection.execute(
-                f"CREATE INDEX IF NOT EXISTS lawrag_chunks_source_document_id_idx "
-                f"ON {self.TABLE_NAME} (source_document_id)"
-            )
-            connection.execute(
-                f"""CREATE TABLE IF NOT EXISTS {self.STATE_TABLE_NAME} (
-                    index_name text PRIMARY KEY,
-                    corpus_sha256 text NOT NULL,
-                    model_name text NOT NULL,
-                    chunk_count integer NOT NULL,
-                    updated_at timestamptz NOT NULL DEFAULT now()
-                )"""
-            )
-
-    @staticmethod
-    def _corpus_fingerprint(chunks: list[dict[str, Any]]) -> str:
-        """Ignore timestamps emitted by the local pipeline so identical content reuses vectors."""
-        digest = hashlib.sha256()
-        volatile = {"created_at", "ingested_at"}
-        for row in sorted(chunks, key=lambda item: str(item.get("chunk_id", ""))):
-            stable_row = {key: value for key, value in row.items() if key not in volatile}
-            serialized = json.dumps(stable_row, ensure_ascii=False, sort_keys=True, default=str)
-            digest.update(serialized.encode("utf-8"))
-            digest.update(b"\n")
-        return digest.hexdigest()
+    def _connect(self) -> Any:
+        return self.store.connect()
 
     def _ensure_index(self) -> None:
-        fingerprint = self._corpus_fingerprint(self.chunks)
-        with self._connect() as connection:
-            self._register_vector(connection)
-            state = connection.execute(
-                f"SELECT corpus_sha256, model_name, chunk_count FROM {self.STATE_TABLE_NAME} "
-                "WHERE index_name = %s",
-                (self.INDEX_NAME,),
-            ).fetchone()
-            row_count = connection.execute(f"SELECT count(*) FROM {self.TABLE_NAME}").fetchone()[0]
-            if state == (fingerprint, self.MODEL_NAME, len(self.chunks)) and row_count == len(self.chunks):
-                return
+        fingerprint = corpus_fingerprint(self.chunks)
+        source_ids = [str(row.get("source_document_id") or "") for row in self.chunks]
+        if self.store.is_index_current(
+            fingerprint,
+            self.MODEL_NAME,
+            len(self.chunks),
+            source_ids,
+        ):
+            self.index_cache_hit = True
+            return
 
         texts = [f"{row.get('heading', '')}\n{row.get('text', '')}" for row in self.chunks]
         vectors = self.encoder.encode(
@@ -455,38 +419,12 @@ class PgVectorRetriever:
         )
         if vectors.shape != (len(self.chunks), self.DIMENSIONS):
             raise RuntimeError(f"Unexpected embedding matrix shape: {vectors.shape}")
-
-        records = []
-        for row, vector in zip(self.chunks, vectors):
-            payload = {key: value for key, value in row.items() if key not in {"created_at", "ingested_at"}}
-            records.append((
-                str(row.get("chunk_id") or ""),
-                str(row.get("source_document_id") or ""),
-                self._Jsonb(payload),
-                self._Vector(vector.tolist()),
-            ))
-
-        with self._connect() as connection:
-            self._register_vector(connection)
-            with connection.transaction():
-                connection.execute(f"DELETE FROM {self.TABLE_NAME}")
-                with connection.cursor() as cursor:
-                    cursor.executemany(
-                        f"INSERT INTO {self.TABLE_NAME} "
-                        "(chunk_id, source_document_id, payload, embedding) VALUES (%s, %s, %s, %s)",
-                        records,
-                    )
-                connection.execute(
-                    f"""INSERT INTO {self.STATE_TABLE_NAME}
-                    (index_name, corpus_sha256, model_name, chunk_count, updated_at)
-                    VALUES (%s, %s, %s, %s, now())
-                    ON CONFLICT (index_name) DO UPDATE SET
-                        corpus_sha256 = EXCLUDED.corpus_sha256,
-                        model_name = EXCLUDED.model_name,
-                        chunk_count = EXCLUDED.chunk_count,
-                        updated_at = now()""",
-                    (self.INDEX_NAME, fingerprint, self.MODEL_NAME, len(self.chunks)),
-                )
+        self.index_write_stats = self.store.upsert_corpus(
+            self.chunks,
+            vectors.tolist(),
+            embedding_model=self.MODEL_NAME,
+            fingerprint=fingerprint,
+        )
 
     def search(
         self,
@@ -516,8 +454,9 @@ class PgVectorRetriever:
             rows = self._search_rows("", (query_vector, query_vector, top_k))
 
         results = []
-        for payload, distance in rows:
-            row = dict(payload)
+        for metadata, text, distance in rows:
+            row = dict(metadata)
+            row["text"] = text
             row["retrieval_score"] = float(1.0 - (float(distance) / 2.0))
             row["retrieval_backend"] = self.backend
             results.append(row)
@@ -527,7 +466,7 @@ class PgVectorRetriever:
         with self._connect() as connection:
             self._register_vector(connection)
             return connection.execute(
-                f"""SELECT payload, embedding <=> %s AS distance
+                f"""SELECT metadata, text, embedding <=> %s AS distance
                     FROM {self.TABLE_NAME}
                     {where_clause}
                     ORDER BY embedding <=> %s

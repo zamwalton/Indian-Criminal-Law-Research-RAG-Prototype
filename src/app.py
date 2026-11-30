@@ -98,7 +98,7 @@ if st.button("Search sources", type="primary", disabled=not question.strip()):
     with st.spinner("Searching the local corpus…"):
         retrieval = service.retrieve(question, {"top_k": top_k})
     if retrieval.index_cache_hit:
-        st.caption("Loaded the saved FAISS index; passage embeddings were reused.")
+        st.caption(f"Loaded saved {retrieval.retriever_used} passage embeddings; only the query was embedded.")
     st.caption(f"Retrieval backend: {retrieval.retriever_used} · confidence gate: {retrieval.gate_decision}")
     if retrieval.fallback_reason:
         st.warning(retrieval.fallback_reason)
