@@ -1,4 +1,4 @@
-"""Small retrieval evaluation runner. Uses the app's retrieval module, not a legal accuracy test."""
+"""Evaluate the shared retrieval service; this is not a legal accuracy test."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.retrieval import apply_confidence_gate, create_retriever
+from src.retrieval_service import RetrievalService
 
 
 def load_jsonl(path: Path) -> list[dict]:
@@ -31,15 +31,17 @@ def main() -> None:
     )
     args = parser.parse_args()
     chunks, questions = load_jsonl(args.chunks), load_jsonl(args.questions)
-    retriever = create_retriever(chunks, mode=args.retrieval_mode)
+    service = RetrievalService(chunks, mode=args.retrieval_mode)
     hits = 0
     section_hits = 0
     section_relevant = 0
     abstention_cases = 0
     abstention_correct = 0
+    retrieval_backend = service.retriever.backend
     for row in questions:
-        results = retriever.search(row["question"], args.top_k)
-        accepted = apply_confidence_gate(results, retriever.backend)
+        outcome = service.retrieve(row["question"], {"top_k": args.top_k})
+        retrieval_backend = outcome.retriever_used
+        results = outcome.ranked_chunks
         expected = set(row.get("expected_source_document_ids", []))
         found = {str(item.get("source_document_id", "")) for item in results}
         if expected and expected & found:
@@ -60,12 +62,12 @@ def main() -> None:
                 section_hits += 1
         if row.get("expect_abstention"):
             abstention_cases += 1
-            if not accepted:
+            if not outcome.accepted_chunks:
                 abstention_correct += 1
     relevant = sum(bool(row.get("expected_source_document_ids")) for row in questions)
     print(json.dumps({
         "questions": len(questions),
-        "retrieval_backend": retriever.backend,
+        "retrieval_backend": retrieval_backend,
         "recall_at_k": hits / relevant if relevant else None,
         "section_hit_at_k": section_hits / section_relevant if section_relevant else None,
         "confidence_gate_abstention_rate_for_expected_abstentions": abstention_correct / abstention_cases if abstention_cases else None,

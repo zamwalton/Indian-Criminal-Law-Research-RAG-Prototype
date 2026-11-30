@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import hashlib
 import json
+import logging
 import os
 import re
 import tempfile
@@ -14,6 +15,7 @@ from typing import Any
 
 
 TOKEN_RE = re.compile(r"[\w]+", re.UNICODE)
+LOGGER = logging.getLogger(__name__)
 LAW_ENDINGS = {"act", "code", "sanhita", "adhiniyam"}
 GENERIC_LAW_WORDS = {"a", "an", "the", "this", "that", "said", "relevant", "applicable", "new", "old"}
 LAW_REFERENCE_BOUNDARIES = {
@@ -150,6 +152,7 @@ class Retriever:
         self.chunks = [row for row in chunks if str(row.get("text", "")).strip()]
         self.mode = mode
         self.backend = "lexical"
+        self.fallback_reason: str | None = None
         self.index_cache_hit = False
         self.faiss_cache_dir = Path(
             faiss_cache_dir or os.environ.get("FAISS_INDEX_CACHE_DIR", self.DEFAULT_FAISS_CACHE_DIR)
@@ -198,11 +201,15 @@ class Retriever:
                 # Keep the in-memory index usable if the cache directory is not writable.
                 pass
             self.backend = "embeddings"
-        except Exception:
-            # Model packages, network access, and local hardware are optional.
+        except Exception as exc:
+            # Keep auto mode usable, but disclose when its requested backend was unavailable.
             self.encoder = None
             self.index = None
             self.backend = "lexical"
+            self.fallback_reason = f"Embeddings unavailable; using lexical retrieval. Details: {exc}"
+            if self.mode == "embeddings":
+                raise RuntimeError(self.fallback_reason) from exc
+            LOGGER.warning("%s", self.fallback_reason)
 
     def _faiss_cache_path(self, texts: list[str]) -> Path:
         digest = hashlib.sha256()
@@ -269,22 +276,33 @@ class Retriever:
         results.sort(key=lambda item: item[0], reverse=True)
         return results[:top_k]
 
-    def search(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
+    def search(
+        self,
+        query: str,
+        top_k: int = 5,
+        source_document_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
         if not query.strip() or not self.chunks:
             return []
         if query_scope_warning(query, self.chunks):
             return []
-        source_document_ids = explicit_source_document_ids(query, self.chunks)
+        query_source_ids = explicit_source_document_ids(query, self.chunks)
+        if source_document_ids and query_source_ids:
+            selected_source_ids = source_document_ids & query_source_ids
+        else:
+            selected_source_ids = source_document_ids or query_source_ids
+        if source_document_ids and query_source_ids and not selected_source_ids:
+            return []
         if self.backend == "embeddings" and self.index is not None and self.encoder is not None:
             vector = self.encoder.encode([query], convert_to_numpy=True, normalize_embeddings=True).astype("float32")
-            search_count = len(self.chunks) if source_document_ids else min(top_k, len(self.chunks))
+            search_count = len(self.chunks) if selected_source_ids else min(top_k, len(self.chunks))
             scores, indices = self.index.search(vector, search_count)
             results = []
             for score, idx in zip(scores[0], indices[0]):
                 if idx < 0:
                     continue
                 chunk = self.chunks[int(idx)]
-                if source_document_ids and str(chunk.get("source_document_id") or "") not in source_document_ids:
+                if selected_source_ids and str(chunk.get("source_document_id") or "") not in selected_source_ids:
                     continue
                 row = dict(chunk)
                 row["retrieval_score"] = float((score + 1.0) / 2.0)
@@ -294,7 +312,7 @@ class Retriever:
                     break
             return results
         results = []
-        for score, chunk in self._lexical_search(query, top_k, source_document_ids):
+        for score, chunk in self._lexical_search(query, top_k, selected_source_ids):
             row = dict(chunk)
             row["retrieval_score"] = score
             row["retrieval_backend"] = self.backend
@@ -317,6 +335,8 @@ class PgVectorRetriever:
         if not self.chunks:
             raise RuntimeError("The corpus has no non-empty passages to index.")
         self.backend = "pgvector"
+        self.fallback_reason: str | None = None
+        self.index_cache_hit = False
         self.dsn = dsn or os.environ.get("PGVECTOR_DSN", self.DEFAULT_DSN)
 
         try:
@@ -468,18 +488,29 @@ class PgVectorRetriever:
                     (self.INDEX_NAME, fingerprint, self.MODEL_NAME, len(self.chunks)),
                 )
 
-    def search(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
+    def search(
+        self,
+        query: str,
+        top_k: int = 5,
+        source_document_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
         if not query.strip() or not self.chunks or query_scope_warning(query, self.chunks):
             return []
-        source_document_ids = explicit_source_document_ids(query, self.chunks)
+        query_source_ids = explicit_source_document_ids(query, self.chunks)
+        if source_document_ids and query_source_ids:
+            selected_source_ids = source_document_ids & query_source_ids
+        else:
+            selected_source_ids = source_document_ids or query_source_ids
+        if source_document_ids and query_source_ids and not selected_source_ids:
+            return []
         vector = self.encoder.encode(
             [query], convert_to_numpy=True, normalize_embeddings=True
         )[0]
         query_vector = self._Vector(vector.tolist())
-        if source_document_ids:
+        if selected_source_ids:
             rows = self._search_rows(
                 "WHERE source_document_id = ANY(%s)",
-                (query_vector, list(source_document_ids), query_vector, top_k),
+                (query_vector, list(selected_source_ids), query_vector, top_k),
             )
         else:
             rows = self._search_rows("", (query_vector, query_vector, top_k))
@@ -505,7 +536,7 @@ class PgVectorRetriever:
             ).fetchall()
 
 
-def create_retriever(chunks: list[dict[str, Any]], mode: str = "auto"):
+def create_retriever(chunks: list[dict[str, Any]], mode: str = "auto") -> Retriever | PgVectorRetriever:
     """Create a retriever for any of the supported local backends."""
     if mode == "pgvector":
         return PgVectorRetriever(chunks)
@@ -516,7 +547,12 @@ def create_retriever(chunks: list[dict[str, Any]], mode: str = "auto"):
 
 def apply_confidence_gate(results: list[dict[str, Any]], backend: str) -> list[dict[str, Any]]:
     """Conservative demonstration threshold; calibrate using a reviewed set."""
+    threshold = confidence_gate_threshold(backend)
     if not results:
         return []
-    threshold = 0.60 if backend in {"embeddings", "pgvector"} else 0.02
     return results if float(results[0].get("retrieval_score", 0.0)) >= threshold else []
+
+
+def confidence_gate_threshold(backend: str) -> float:
+    """Return the existing confidence-gate threshold for a retrieval backend."""
+    return 0.60 if backend in {"embeddings", "pgvector"} else 0.02

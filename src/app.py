@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 from typing import Any
 
 import streamlit as st
 
-from answer import ask_ollama, evidence_only_answer, list_ollama_models
-from retrieval import create_retriever, apply_confidence_gate, query_scope_warning
-
-
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.answer import list_ollama_models
+from src.retrieval_service import RetrievalService
+
+
 CHUNKS_PATH = ROOT / "data" / "processed" / "gold_chunks.jsonl"
 
 
@@ -28,8 +32,9 @@ def load_chunks(path: str, modified: float) -> list[dict[str, Any]]:
 
 
 @st.cache_resource(show_spinner="Preparing local search…")
-def make_retriever(path: str, modified: float, mode: str):
-    return create_retriever(load_chunks(path, modified), mode=mode)
+def make_service(path: str, modified: float, mode: str) -> RetrievalService:
+    """Cache the shared retrieval service and its local index across app reruns."""
+    return RetrievalService(load_chunks(path, modified), mode=mode)
 
 
 st.set_page_config(page_title="Indian Criminal Law Research Assistant", page_icon="⚖️", layout="wide")
@@ -77,7 +82,7 @@ with st.sidebar:
             st.caption("To add a model, run `ollama pull <model-name:tag>` in PowerShell, then refresh this list.")
             model = st.text_input("Ollama model name", value="qwen2.5:3b")
     if st.button("Reload retriever"):
-        make_retriever.clear()
+        make_service.clear()
         st.rerun()
 
 corpus_types = sorted({str(row.get("document_type", "unknown")) for row in chunks})
@@ -86,35 +91,29 @@ question = st.text_area("Research question", placeholder="Example: What does the
 
 if st.button("Search sources", type="primary", disabled=not question.strip()):
     try:
-        retriever = make_retriever(str(CHUNKS_PATH), modified, mode)
+        service = make_service(str(CHUNKS_PATH), modified, mode)
     except RuntimeError as exc:
         st.error(str(exc))
         st.stop()
-    if getattr(retriever, "index_cache_hit", False):
+    with st.spinner("Searching the local corpus…"):
+        retrieval = service.retrieve(question, {"top_k": top_k})
+    if retrieval.index_cache_hit:
         st.caption("Loaded the saved FAISS index; passage embeddings were reused.")
-    scope_warning = query_scope_warning(question, chunks)
-    if scope_warning:
-        st.info(scope_warning)
-        results = []
-    else:
-        with st.spinner("Searching the local corpus…"):
-            results = retriever.search(question, top_k=top_k)
-        # Conservative prototype threshold; calibrate against reviewed questions.
-        results = apply_confidence_gate(results, retriever.backend)
-    if not results:
-        if not scope_warning:
-            st.error(evidence_only_answer(question, results))
+    st.caption(f"Retrieval backend: {retrieval.retriever_used} · confidence gate: {retrieval.gate_decision}")
+    if retrieval.fallback_reason:
+        st.warning(retrieval.fallback_reason)
+    if retrieval.scope_warning:
+        st.info(retrieval.scope_warning)
     else:
         st.subheader("Answer")
-        if generate:
-            try:
-                st.write(ask_ollama(question, results, model=model))
-            except RuntimeError as exc:
-                st.warning(f"{exc} The draft was omitted; review the retrieved passages below.")
-        else:
-            st.write(evidence_only_answer(question, results))
-        st.subheader("Retrieved primary-source passages")
-        for index, row in enumerate(results, start=1):
+        answer = service.answer(question, retrieval, generate=generate, model=model)
+        if answer.warning:
+            st.warning(answer.warning)
+        elif answer.text:
+            st.write(answer.text)
+        if retrieval.accepted_chunks:
+            st.subheader("Retrieved primary-source passages")
+        for index, row in enumerate(retrieval.accepted_chunks, start=1):
             authority = row.get("official_title") or row.get("title") or row.get("source_document_id") or "Source"
             identifier = row.get("section_number") or row.get("neutral_citation") or row.get("section_or_case_id") or "Identifier not recorded"
             title = f"[E{index}] [{row.get('document_type', 'unknown')}] {authority} · {identifier} · score {row['retrieval_score']:.3f}"
