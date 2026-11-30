@@ -11,9 +11,12 @@ import re
 import tempfile
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .postgres_store import PostgresStore, corpus_fingerprint
+
+if TYPE_CHECKING:
+    from .hybrid_retrieval import HybridPgVectorRetriever
 
 
 TOKEN_RE = re.compile(r"[\w]+", re.UNICODE)
@@ -475,8 +478,15 @@ class PgVectorRetriever:
             ).fetchall()
 
 
-def create_retriever(chunks: list[dict[str, Any]], mode: str = "auto") -> Retriever | PgVectorRetriever:
+def create_retriever(
+    chunks: list[dict[str, Any]],
+    mode: str = "hybrid",
+) -> Retriever | PgVectorRetriever | HybridPgVectorRetriever:
     """Create a retriever for any of the supported local backends."""
+    if mode == "hybrid":
+        from .hybrid_retrieval import HybridPgVectorRetriever
+
+        return HybridPgVectorRetriever(chunks)
     if mode == "pgvector":
         return PgVectorRetriever(chunks)
     if mode not in {"auto", "lexical", "embeddings"}:
@@ -494,4 +504,6 @@ def apply_confidence_gate(results: list[dict[str, Any]], backend: str) -> list[d
 
 def confidence_gate_threshold(backend: str) -> float:
     """Return the existing confidence-gate threshold for a retrieval backend."""
+    if backend == "hybrid":
+        return 0.30
     return 0.60 if backend in {"embeddings", "pgvector"} else 0.02

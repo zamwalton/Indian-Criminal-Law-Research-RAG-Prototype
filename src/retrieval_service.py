@@ -66,7 +66,7 @@ class RetrievalService:
     def __init__(
         self,
         chunks: list[dict[str, Any]],
-        mode: str = "auto",
+        mode: str = "hybrid",
         retriever: RetrievalBackend | None = None,
     ) -> None:
         """Build the selected retriever once, or accept a test double."""

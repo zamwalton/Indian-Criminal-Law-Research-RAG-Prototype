@@ -22,13 +22,13 @@ py -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-Optional semantic retrieval:
+Deprecated FAISS/BM25 comparison modes (developer only):
 
 ```powershell
 python -m pip install -r requirements-embeddings.txt
 ```
 
-To build the saved FAISS index before launching the app, run `python -m src.index_faiss` after the pipeline has created `data/processed/gold_chunks.jsonl`. The index is stored under `data/index/faiss/` (ignored by Git) and is reused on later app starts as long as the passages and embedding model are unchanged. The first build still embeds the corpus; subsequent searches embed only the question. The app also caches the loaded retriever while it stays running.
+FAISS and BM25 remain available for local comparisons. They are deprecated and hidden in the app unless `LAWRAG_DEV_MODE=1` is set. To build the saved FAISS index for a comparison, run `python -m src.index_faiss` after the pipeline has created `data/processed/gold_chunks.jsonl`.
 
 Persistent PostgreSQL storage with pgvector:
 
@@ -49,7 +49,9 @@ python -m src.pipeline
 python -m src.index_pgvector
 ```
 
-The loader upserts by stable `source_document_id` and `chunk_id`, removes stale chunks only for source documents included in that load, and reuses embeddings when the corpus fingerprint and model match. The SQL migration files are in `migrations/`. The application can then use `pgvector` mode; dense search uses cosine distance in PostgreSQL. Existing legacy `lawrag_chunks` tables are left untouched.
+The loader upserts by stable `source_document_id` and `chunk_id`, removes stale chunks only for source documents included in that load, and reuses embeddings when the corpus fingerprint and model match. The SQL migration files are in `migrations/`. The application uses hybrid retrieval by default: PostgreSQL vector search and full-text search are combined with reciprocal rank fusion. Explicitly named laws become source-document filters. Existing legacy `lawrag_chunks` tables are left untouched.
+
+Hybrid settings can be changed with environment variables: `LAWRAG_RRF_K` defaults to `60`, and `LAWRAG_HYBRID_CANDIDATES` defaults to `50`. The optional cross-encoder is disabled unless `LAWRAG_CROSS_ENCODER_MODEL` is set; then it reranks up to `LAWRAG_RERANK_TOP_N` candidates (default `30`, allowed range `20`–`50`). Model or database errors are reported; hybrid mode does not switch to a different backend automatically.
 
 `data/manifest.csv` is prefilled with the three official act source records. Download the PDFs in a browser or run `powershell -ExecutionPolicy Bypass -File scripts/download_sources.ps1` when the official site is reachable. The helper refuses to overwrite existing files, checks the PDF signature, and prints SHA-256 hashes. Review those hashes and fill `downloaded_at` and `content_sha256` in the manifest. Keep only files whose sources and reuse terms you have reviewed. PDFs need selectable text; scanned PDFs are recorded as empty/unreadable and require separate OCR review. Copy `data/manifest.example.csv` when adding other source types.
 
@@ -67,7 +69,7 @@ Start the interface:
 streamlit run src/app.py
 ```
 
-By default the app retrieves passages and shows an evidence-only response. To enable semantic search, install the optional embedding dependencies; the first run downloads the embedding model. To enable local answer synthesis, install and run [Ollama](https://ollama.com/) separately, then download a model with `ollama pull <model-name:tag>`. The app lists models installed in Ollama in its sidebar, where you can select one for answer generation. Model performance varies by machine. If local model generation is unavailable, keep evidence-only mode; the app will not call a paid API.
+By default the app uses hybrid search and shows an evidence-only response. It requires the local PostgreSQL schema and corpus index above, plus the embedding dependencies. To compare deprecated FAISS/BM25 or dense-only pgvector retrieval in the app, set `$env:LAWRAG_DEV_MODE = "1"` before launching Streamlit. To enable local answer synthesis, install and run [Ollama](https://ollama.com/) separately, then download a model with `ollama pull <model-name:tag>`. The app lists models installed in Ollama in its sidebar, where you can select one for answer generation. Model performance varies by machine. If local model generation is unavailable, keep evidence-only mode; the app will not call a paid API.
 
 ## Databricks Free Edition path
 
@@ -86,7 +88,7 @@ Copy `eval/questions.example.jsonl` to `eval/questions.jsonl` and replace placeh
 python eval/run_eval.py
 ```
 
-To run the same labeled questions against a backend, use `python eval/run_eval.py --retrieval-mode embeddings` or `python eval/run_eval.py --retrieval-mode pgvector`. The FAISS evaluation reuses the saved disk index; pgvector requires the local PostgreSQL service, the schema migration, and `requirements-pgvector.txt`. Other choices are `--retrieval-mode lexical`; `auto` is the default. The report measures retrieval coverage only. Add `expected_section_numbers` for questions that require a particular statute section; the evaluator then reports `section_hit_at_k` as well as source-document `recall_at_k`. A person must review whether each citation supports the answer and whether the source is current and applicable.
+Hybrid is the evaluator default and requires the local PostgreSQL service, applied schema migration, and `requirements-pgvector.txt`. Use `python eval/run_eval.py --retrieval-mode embeddings`, `--retrieval-mode pgvector`, or `--retrieval-mode lexical` for development comparisons; FAISS and BM25 are deprecated. The report measures retrieval coverage only. Add `expected_section_numbers` for questions that require a particular statute section; the evaluator then reports `section_hit_at_k` as well as source-document `recall_at_k`. A person must review whether each citation supports the answer and whether the source is current and applicable.
 
 ## Source and version rules
 

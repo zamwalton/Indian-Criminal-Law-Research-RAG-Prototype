@@ -25,9 +25,9 @@ def main() -> None:
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument(
         "--retrieval-mode",
-        choices=("auto", "lexical", "embeddings", "pgvector"),
-        default="auto",
-        help="Select the local retrieval backend. pgvector requires the local database to be running.",
+        choices=("hybrid", "pgvector", "embeddings", "lexical", "auto"),
+        default="hybrid",
+        help="Hybrid uses PostgreSQL vector and full-text search. Legacy modes are for development comparisons.",
     )
     args = parser.parse_args()
     chunks, questions = load_jsonl(args.chunks), load_jsonl(args.questions)

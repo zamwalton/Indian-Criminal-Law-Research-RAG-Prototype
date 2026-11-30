@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -57,11 +58,17 @@ if not chunks:
 
 with st.sidebar:
     st.header("Search settings")
-    mode = st.selectbox(
-        "Retrieval mode",
-        ["auto", "lexical", "embeddings", "pgvector"],
-        help="FAISS saves passage vectors locally after its first build; pgvector stores them in the local PostgreSQL database.",
-    )
+    mode = "hybrid"
+    developer_mode = os.environ.get("LAWRAG_DEV_MODE", "").strip().lower() in {"1", "true", "yes"}
+    if developer_mode:
+        st.caption("Developer mode: FAISS and BM25 are deprecated comparison backends.")
+        mode = st.selectbox(
+            "Developer retrieval backend",
+            ["hybrid", "pgvector", "embeddings", "lexical"],
+            help="Hybrid is the standard path. Other modes remain for local comparisons.",
+        )
+    else:
+        st.caption("Hybrid search combines PostgreSQL vector search with full-text search.")
     top_k = st.slider("Evidence passages", min_value=1, max_value=10, value=5)
     generate = st.checkbox("Generate an answer with local Ollama", value=False, help="Uses a model installed in Ollama on this computer. No hosted model is called.")
     model = "qwen2.5:3b"
