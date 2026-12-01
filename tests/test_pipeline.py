@@ -122,6 +122,31 @@ class PipelineIncrementalTests(unittest.TestCase):
         self.assertIn("duplicate_chunk_text", {issue["code"] for issue in report["errors"]})
         self.assertFalse((self.output / "gold_chunks.jsonl").exists())
 
+    def test_statute_schedule_rows_are_not_mistaken_for_section_headings(self) -> None:
+        source = self.source(
+            "act.txt",
+            "1. Short title.\nThis Act has a short title.\n\n"
+            "2. Definitions.\nWords have the meanings set out here.\n"
+            "section 8, section 9 and section 10 of the Act also apply.\n\n"
+            "THE FIRST SCHEDULE\nClassification of offences\n"
+            "7 years and fine.\n7 years and fine.\n",
+        )
+        self.write_manifest([{
+            "source_document_id": "act", "source_file": str(source),
+            "document_type": "statute", "official_title": "Test Act",
+        }])
+
+        report = pipeline.build(self.manifest, self.output)
+
+        self.assertEqual(report["status"], "success")
+        chunks = [
+            json.loads(line)
+            for line in (self.output / "gold_chunks.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual([chunk["section_number"] for chunk in chunks[:2]], ["1", "2"])
+        self.assertTrue(chunks[-1]["heading"].startswith("Schedule part "))
+        self.assertEqual(chunks[-1]["section_number"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

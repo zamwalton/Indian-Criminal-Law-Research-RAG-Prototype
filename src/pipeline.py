@@ -17,7 +17,7 @@ from typing import Any, Iterable
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = ROOT / "data" / "manifest.csv"
 DEFAULT_OUTPUT = ROOT / "data" / "processed"
-CHUNKING_VERSION = "legal-units-v2"
+CHUNKING_VERSION = "legal-units-v3"
 NORMALIZER_VERSION = "text-normalization-v1"
 QUALITY_REPORT_NAME = "pipeline_quality_report.json"
 
@@ -76,22 +76,37 @@ def normalize_text(text: str) -> str:
 def split_units(text: str, document_type: str) -> list[tuple[str, str]]:
     """Return heading/text units, preserving section labels when recognizable."""
     if document_type == "statute":
-        pattern = re.compile(
-            r"(?m)^(?P<head>(?:Section\s+)?\d+[A-Z]?(?:\.\s*(?:\([^)]+\)\s*)?|\s+(?:\([^)]+\)\s*)?)[^\n]{1,180})\s*$",
-            re.IGNORECASE,
+        schedule_pattern = re.compile(
+            r"(?im)^\s*THE\s+(?:FIRST|SECOND|THIRD|FOURTH|FIFTH|SIXTH|SEVENTH|EIGHTH|NINTH|TENTH|\d+(?:ST|ND|RD|TH))\s+SCHEDULE\b"
         )
-        matches = [
-            match
-            for match in pattern.finditer(text)
-            if not re.match(r"(?:Section\s+)?\d+\s+of\s+\d{4}\b", match.group("head"), re.IGNORECASE)
-        ]
+        schedule_match = schedule_pattern.search(text)
+        body_text = text[: schedule_match.start()] if schedule_match else text
+        section_pattern = re.compile(
+            r"(?m)^(?P<head>\d+[A-Z]?\.\s*[^\n]{1,180})\s*$",
+        )
+        matches = list(section_pattern.finditer(body_text))
         if matches:
             units: list[tuple[str, str]] = []
             if matches[0].start() > 0 and text[: matches[0].start()].strip():
-                units.append(("Preamble", text[: matches[0].start()].strip()))
+                units.append(("Preamble", body_text[: matches[0].start()].strip()))
             for index, match in enumerate(matches):
-                end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-                units.append((match.group("head").strip(), text[match.start() : end].strip()))
+                end = matches[index + 1].start() if index + 1 < len(matches) else len(body_text)
+                units.append((match.group("head").strip(), body_text[match.start() : end].strip()))
+            if schedule_match:
+                schedule_lines = [line.strip() for line in text[schedule_match.start() :].splitlines() if line.strip()]
+                pending_lines: list[str] = []
+                pending_words = 0
+                part_number = 1
+                for line in schedule_lines:
+                    line_words = len(line.split())
+                    if pending_lines and pending_words + line_words > 550:
+                        units.append((f"Schedule part {part_number}", "\n".join(pending_lines)))
+                        part_number += 1
+                        pending_lines, pending_words = [], 0
+                    pending_lines.append(line)
+                    pending_words += line_words
+                if pending_lines:
+                    units.append((f"Schedule part {part_number}", "\n".join(pending_lines)))
             return units
     paragraphs = [part.strip() for part in re.split(r"\n\s*\n", text) if part.strip()]
     if not paragraphs:
@@ -120,7 +135,7 @@ def make_chunks(document: dict[str, Any], target_words: int = 550) -> list[dict[
             r"(?:Section\s+)?(?P<number>\d+[A-Z]?)\b", headings[0], re.IGNORECASE
         )
         section_number = ""
-        if document_type == "statute":
+        if document_type == "statute" and not headings[0].startswith("Schedule part "):
             section_number = section_match.group("number") if section_match else headings[0]
         chunk.update(
             {
