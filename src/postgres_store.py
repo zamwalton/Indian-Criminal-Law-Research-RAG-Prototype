@@ -42,6 +42,34 @@ def corpus_fingerprint(chunks: list[dict[str, Any]]) -> str:
     return digest.hexdigest()
 
 
+def embedding_input_sha256(chunk: dict[str, Any]) -> str:
+    """Hash the exact heading and passage text supplied to the embedding model."""
+    embedding_text = f"{chunk.get('heading', '')}\n{chunk.get('text', '')}"
+    return hashlib.sha256(embedding_text.encode("utf-8")).hexdigest()
+
+
+def stale_embedding_chunk_ids(
+    chunks: list[dict[str, Any]],
+    stored_states: dict[str, dict[str, Any]],
+    embedding_model: str,
+) -> set[str]:
+    """Select chunks with missing vectors or stale model, chunker, or input text."""
+    stale: set[str] = set()
+    for chunk in chunks:
+        chunk_id = str(chunk.get("chunk_id") or "")
+        state = stored_states.get(chunk_id)
+        expected_version = str(chunk.get("chunking_version") or chunk.get("chunker_version") or "unknown")
+        if (
+            not state
+            or state.get("embedding") is None
+            or state.get("embedding_model") != embedding_model
+            or state.get("chunking_version") != expected_version
+            or state.get("chunk_text_sha256") != embedding_input_sha256(chunk)
+        ):
+            stale.add(chunk_id)
+    return stale
+
+
 def prepare_corpus_records(
     chunks: list[dict[str, Any]],
     embeddings: Sequence[Sequence[float]],
@@ -58,7 +86,7 @@ def prepare_corpus_records(
     prepared_chunks: list[dict[str, Any]] = []
     seen_chunk_ids: set[str] = set()
     chunk_specific_keys = {
-        "chunk_id", "chunk_index", "chunker_version", "heading", "section_number",
+        "chunk_id", "chunk_index", "chunker_version", "chunking_version", "heading", "section_number",
         "section_or_case_id", "text", "word_count", "created_at", "ingested_at",
     }
 
@@ -104,8 +132,9 @@ def prepare_corpus_records(
                 "jurisdiction": str(row.get("jurisdiction") or ""),
                 "effective_date": parse_date(row.get("effective_from"), "effective_from", chunk_id),
                 "source_hash": str(row.get("content_sha256") or row.get("source_hash") or "") or None,
-                "chunking_version": str(row.get("chunker_version") or "unknown"),
+                "chunking_version": str(row.get("chunking_version") or row.get("chunker_version") or "unknown"),
                 "embedding_model": embedding_model,
+                "chunk_text_sha256": embedding_input_sha256(row),
                 "metadata": {key: value for key, value in row.items() if key != "text"},
             }
         )
@@ -204,11 +233,36 @@ class PostgresStore:
             ).fetchone()
             if state != (fingerprint, embedding_model, chunk_count, selected_sources):
                 return False
-            stored_count = connection.execute(
-                "SELECT count(*) FROM chunks WHERE source_document_id = ANY(%s)",
-                (selected_sources,),
-            ).fetchone()[0]
-        return stored_count == chunk_count
+            stored_count, stale_count = connection.execute(
+                """SELECT count(*), count(*) FILTER (
+                       WHERE chunk_text_sha256 = '' OR embedding_model <> %s
+                   )
+                   FROM chunks WHERE source_document_id = ANY(%s)""",
+                (embedding_model, selected_sources),
+            ).fetchone()
+        return stored_count == chunk_count and stale_count == 0
+
+    def get_chunk_embedding_states(self, chunk_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """Load saved vectors and their versions so unchanged chunk embeddings can be reused."""
+        if not chunk_ids:
+            return {}
+        with self.connect() as connection:
+            self._register_vector(connection)
+            rows = connection.execute(
+                """SELECT chunk_id, chunking_version, embedding_model,
+                          chunk_text_sha256, embedding
+                   FROM chunks WHERE chunk_id = ANY(%s)""",
+                (list(chunk_ids),),
+            ).fetchall()
+        return {
+            row[0]: {
+                "chunking_version": row[1],
+                "embedding_model": row[2],
+                "chunk_text_sha256": row[3],
+                "embedding": row[4],
+            }
+            for row in rows
+        }
 
     def upsert_corpus(
         self,
@@ -217,7 +271,7 @@ class PostgresStore:
         embedding_model: str,
         fingerprint: str,
     ) -> dict[str, int | str]:
-        """Upsert documents and chunks, then remove only stale chunks for loaded sources."""
+        """Upsert the full corpus snapshot, then remove rows absent from that snapshot."""
         documents, prepared_chunks = prepare_corpus_records(
             chunks,
             embeddings,
@@ -248,8 +302,9 @@ class PostgresStore:
             updated_at = now()"""
         chunk_sql = """INSERT INTO chunks (
             chunk_id, source_document_id, text, heading, embedding, law_name, section,
-            jurisdiction, effective_date, source_hash, chunking_version, embedding_model, metadata
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            jurisdiction, effective_date, source_hash, chunking_version, embedding_model,
+            metadata, chunk_text_sha256
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (chunk_id) DO UPDATE SET
             source_document_id = EXCLUDED.source_document_id,
             text = EXCLUDED.text,
@@ -262,9 +317,11 @@ class PostgresStore:
             source_hash = EXCLUDED.source_hash,
             chunking_version = EXCLUDED.chunking_version,
             embedding_model = EXCLUDED.embedding_model,
+            chunk_text_sha256 = EXCLUDED.chunk_text_sha256,
             metadata = EXCLUDED.metadata"""
 
         stale_chunks_removed = 0
+        stale_documents_removed = 0
         with self.connect() as connection:
             self._register_vector(connection)
             with connection.transaction():
@@ -290,15 +347,21 @@ class PostgresStore:
                                 self._Vector(row["embedding"]), row["law_name"], row["section"],
                                 row["jurisdiction"], row["effective_date"], row["source_hash"],
                                 row["chunking_version"], row["embedding_model"], self._Jsonb(row["metadata"]),
+                                row["chunk_text_sha256"],
                             )
                             for row in prepared_chunks
                         ],
                     )
                 delete_cursor = connection.execute(
-                    "DELETE FROM chunks WHERE source_document_id = ANY(%s) AND chunk_id <> ALL(%s)",
-                    (source_ids, chunk_ids),
+                    "DELETE FROM chunks WHERE chunk_id <> ALL(%s)",
+                    (chunk_ids,),
                 )
                 stale_chunks_removed = max(delete_cursor.rowcount, 0)
+                document_delete_cursor = connection.execute(
+                    "DELETE FROM documents WHERE source_document_id <> ALL(%s)",
+                    (source_ids,),
+                )
+                stale_documents_removed = max(document_delete_cursor.rowcount, 0)
                 connection.execute(
                     """INSERT INTO corpus_index_state
                     (index_name, corpus_sha256, embedding_model, chunk_count, source_document_ids, updated_at)
@@ -315,4 +378,5 @@ class PostgresStore:
             "documents_upserted": len(documents),
             "chunks_upserted": len(prepared_chunks),
             "stale_chunks_removed": stale_chunks_removed,
+            "stale_documents_removed": stale_documents_removed,
         }

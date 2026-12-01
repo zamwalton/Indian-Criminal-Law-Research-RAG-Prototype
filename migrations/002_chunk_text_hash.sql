@@ -1,0 +1,2 @@
+ALTER TABLE chunks
+    ADD COLUMN IF NOT EXISTS chunk_text_sha256 text NOT NULL DEFAULT '';

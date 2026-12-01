@@ -6,7 +6,13 @@ from datetime import date
 from pathlib import Path
 import unittest
 
-from src.postgres_store import corpus_fingerprint, parse_date, prepare_corpus_records
+from src.postgres_store import (
+    corpus_fingerprint,
+    embedding_input_sha256,
+    parse_date,
+    prepare_corpus_records,
+    stale_embedding_chunk_ids,
+)
 
 
 class PostgresStoreRecordTests(unittest.TestCase):
@@ -42,6 +48,7 @@ class PostgresStoreRecordTests(unittest.TestCase):
         self.assertEqual(chunks[0]["law_name"], "Bharatiya Nyaya Sanhita 2023")
         self.assertEqual(chunks[0]["chunking_version"], "legal-units-v2")
         self.assertEqual(chunks[0]["embedding_model"], "test-model")
+        self.assertEqual(chunks[0]["chunk_text_sha256"], embedding_input_sha256(self.chunk))
         self.assertEqual(chunks[0]["embedding"], self.embedding)
         self.assertNotIn("text", chunks[0]["metadata"])
 
@@ -64,6 +71,38 @@ class PostgresStoreRecordTests(unittest.TestCase):
         later = dict(self.chunk, created_at="2026-11-30T12:00:00+00:00")
         self.assertEqual(corpus_fingerprint([self.chunk]), corpus_fingerprint([later]))
 
+    def test_only_missing_or_changed_embedding_inputs_are_stale(self) -> None:
+        stored = {
+            "bns-2023:0001": {
+                "chunking_version": "legal-units-v2",
+                "embedding_model": "test-model",
+                "chunk_text_sha256": embedding_input_sha256(self.chunk),
+                "embedding": self.embedding,
+            }
+        }
+        changed_text = dict(self.chunk, text="A revised theft definition.")
+        missing = dict(self.chunk, chunk_id="bns-2023:0002")
+
+        stale = stale_embedding_chunk_ids([self.chunk, changed_text, missing], stored, "test-model")
+
+        self.assertEqual(stale, {"bns-2023:0001", "bns-2023:0002"})
+        source_updated = dict(self.chunk, content_sha256="updated-source-hash")
+        self.assertEqual(stale_embedding_chunk_ids([source_updated], stored, "test-model"), set())
+
+    def test_model_and_chunker_changes_mark_embeddings_stale(self) -> None:
+        state = {
+            "bns-2023:0001": {
+                "chunking_version": "old-version",
+                "embedding_model": "old-model",
+                "chunk_text_sha256": embedding_input_sha256(self.chunk),
+                "embedding": self.embedding,
+            }
+        }
+        self.assertEqual(
+            stale_embedding_chunk_ids([self.chunk], state, "test-model"),
+            {"bns-2023:0001"},
+        )
+
     def test_migration_defines_vector_full_text_and_metadata_indexes(self) -> None:
         """Keep the SQL migration aligned with the phase-two schema requirements."""
         migration_path = Path(__file__).resolve().parents[1] / "migrations" / "001_postgres_corpus.sql"
@@ -85,6 +124,8 @@ class PostgresStoreRecordTests(unittest.TestCase):
         ):
             with self.subTest(required=required):
                 self.assertIn(required, migration)
+        incremental_migration = migration_path.with_name("002_chunk_text_hash.sql").read_text(encoding="utf-8")
+        self.assertIn("chunk_text_sha256", incremental_migration)
 
 
 if __name__ == "__main__":

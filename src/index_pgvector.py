@@ -33,6 +33,7 @@ def main() -> None:
             {
                 "status": "ready",
                 "retrieval_backend": retriever.backend,
+                "embedding_model": retriever.MODEL_NAME,
                 "indexed_passages": len(retriever.chunks),
                 "storage_tables": ["documents", "chunks"],
                 "embedding_cache_hit": retriever.index_cache_hit,

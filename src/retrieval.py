@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .postgres_store import PostgresStore, corpus_fingerprint
+from .postgres_store import PostgresStore, corpus_fingerprint, stale_embedding_chunk_ids
 
 if TYPE_CHECKING:
     from .hybrid_retrieval import HybridPgVectorRetriever
@@ -420,6 +420,9 @@ class PgVectorRetriever:
             "documents_upserted": 0,
             "chunks_upserted": 0,
             "stale_chunks_removed": 0,
+            "stale_documents_removed": 0,
+            "chunks_embedded": 0,
+            "chunks_reused": 0,
         }
         self.dsn = dsn or os.environ.get("PGVECTOR_DSN", self.DEFAULT_DSN)
 
@@ -488,21 +491,39 @@ class PgVectorRetriever:
             self.index_cache_hit = True
             return
 
-        texts = [f"{row.get('heading', '')}\n{row.get('text', '')}" for row in self.chunks]
-        vectors = self.encoder.encode(
-            texts,
-            convert_to_numpy=True,
-            normalize_embeddings=True,
-            show_progress_bar=True,
-        )
-        if vectors.shape != (len(self.chunks), self.DIMENSIONS):
-            raise RuntimeError(f"Unexpected embedding matrix shape: {vectors.shape}")
+        chunk_ids = [str(row.get("chunk_id") or "") for row in self.chunks]
+        states = self.store.get_chunk_embedding_states(chunk_ids)
+        stale_ids = stale_embedding_chunk_ids(self.chunks, states, self.MODEL_NAME)
+        stale_chunks = [row for row in self.chunks if str(row.get("chunk_id") or "") in stale_ids]
+        new_vectors: dict[str, list[float]] = {}
+        if stale_chunks:
+            texts = [f"{row.get('heading', '')}\n{row.get('text', '')}" for row in stale_chunks]
+            vectors = self.encoder.encode(
+                texts,
+                convert_to_numpy=True,
+                normalize_embeddings=True,
+                show_progress_bar=True,
+            )
+            if vectors.shape != (len(stale_chunks), self.DIMENSIONS):
+                raise RuntimeError(f"Unexpected embedding matrix shape: {vectors.shape}")
+            new_vectors = {
+                str(row["chunk_id"]): vector.astype("float32").tolist()
+                for row, vector in zip(stale_chunks, vectors)
+            }
+        all_vectors = []
+        for chunk_id in chunk_ids:
+            if chunk_id in new_vectors:
+                all_vectors.append(new_vectors[chunk_id])
+            else:
+                all_vectors.append([float(value) for value in states[chunk_id]["embedding"]])
         self.index_write_stats = self.store.upsert_corpus(
             self.chunks,
-            vectors.tolist(),
+            all_vectors,
             embedding_model=self.MODEL_NAME,
             fingerprint=fingerprint,
         )
+        self.index_write_stats["chunks_embedded"] = len(stale_chunks)
+        self.index_write_stats["chunks_reused"] = len(self.chunks) - len(stale_chunks)
 
     def search(
         self,

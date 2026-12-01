@@ -6,7 +6,9 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import re
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -15,6 +17,9 @@ from typing import Any, Iterable
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = ROOT / "data" / "manifest.csv"
 DEFAULT_OUTPUT = ROOT / "data" / "processed"
+CHUNKING_VERSION = "legal-units-v2"
+NORMALIZER_VERSION = "text-normalization-v1"
+QUALITY_REPORT_NAME = "pipeline_quality_report.json"
 
 
 def utc_now() -> str:
@@ -29,22 +34,35 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def extract_text(path: Path) -> str:
+def extract_text_with_quality(path: Path) -> tuple[str, list[int]]:
+    """Extract text and return 1-based PDF pages without selectable text."""
     suffix = path.suffix.lower()
     if suffix in {".txt", ".md", ".html", ".htm"}:
         text = path.read_text(encoding="utf-8", errors="replace")
         if suffix in {".html", ".htm"}:
             text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", text)
             text = re.sub(r"(?s)<[^>]+>", " ", text)
-        return text
+        return text, []
     if suffix == ".pdf":
         try:
             from pypdf import PdfReader
         except ImportError as exc:
             raise RuntimeError("PDF input requires pypdf. Install requirements.txt first.") from exc
         reader = PdfReader(str(path))
-        return "\n\n".join(page.extract_text() or "" for page in reader.pages)
+        page_texts: list[str] = []
+        empty_pages: list[int] = []
+        for page_number, page in enumerate(reader.pages, start=1):
+            page_text = page.extract_text() or ""
+            if not page_text.strip():
+                empty_pages.append(page_number)
+            page_texts.append(page_text)
+        return "\n\n".join(page_texts), empty_pages
     raise ValueError(f"Unsupported source file type: {suffix or '(none)'}")
+
+
+def extract_text(path: Path) -> str:
+    """Extract text from one supported source file."""
+    return extract_text_with_quality(path)[0]
 
 
 def normalize_text(text: str) -> str:
@@ -112,7 +130,8 @@ def make_chunks(document: dict[str, Any], target_words: int = 550) -> list[dict[
                 "section_number": section_number,
                 "text": body,
                 "word_count": len(body.split()),
-                "chunker_version": "legal-units-v2",
+                "chunker_version": CHUNKING_VERSION,
+                "chunking_version": CHUNKING_VERSION,
                 "created_at": utc_now(),
             }
         )
@@ -143,57 +162,401 @@ def read_manifest(manifest_path: Path) -> list[dict[str, str]]:
 
 
 def write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
+    """Atomically replace one JSONL output file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as stream:
-        for row in rows:
-            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    temporary_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as stream:
+            temporary_path = stream.name
+            for row in rows:
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path and os.path.exists(temporary_path):
+            os.remove(temporary_path)
 
 
-def build(manifest_path: Path, output_dir: Path) -> dict[str, int]:
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Read an existing JSONL stage and identify malformed cached rows clearly."""
+    if not path.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, start=1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"Invalid JSON in {path} at line {line_number}: {exc}") from exc
+            if not isinstance(row, dict):
+                raise RuntimeError(f"Expected a JSON object in {path} at line {line_number}.")
+            rows.append(row)
+    return rows
+
+
+def _by_source(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        source_id = str(row.get("source_document_id") or "").strip()
+        if source_id:
+            grouped.setdefault(source_id, []).append(row)
+    return grouped
+
+
+def _refresh_metadata(
+    cached: dict[str, Any],
+    manifest_row: dict[str, Any],
+    preserved_fields: set[str],
+) -> dict[str, Any]:
+    """Update manifest metadata while reusing an unchanged stage's content."""
+    refreshed = dict(cached)
+    refreshed.update(manifest_row)
+    for field in preserved_fields:
+        if field in cached:
+            refreshed[field] = cached[field]
+    return refreshed
+
+
+def _write_json(path: Path, value: dict[str, Any]) -> None:
+    """Atomically write the pipeline quality report."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as stream:
+            temporary_path = stream.name
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path and os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+
+def _chunk_quality_issues(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Find duplicate identities and duplicate normalized passage text per source."""
+    issues: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_text: dict[tuple[str, str], str] = {}
+    for row in chunks:
+        source_id = str(row.get("source_document_id") or "")
+        chunk_id = str(row.get("chunk_id") or "")
+        text = normalize_text(str(row.get("text") or "")).casefold()
+        if not chunk_id:
+            issues.append({"source_document_id": source_id, "code": "missing_chunk_id", "message": "A gold passage has no chunk_id."})
+        elif chunk_id in seen_ids:
+            issues.append({"source_document_id": source_id, "chunk_id": chunk_id, "code": "duplicate_chunk_id", "message": "The gold output contains a duplicate chunk_id."})
+        else:
+            seen_ids.add(chunk_id)
+        if not text:
+            issues.append({"source_document_id": source_id, "chunk_id": chunk_id, "code": "empty_chunk_text", "message": "A gold passage has empty text."})
+            continue
+        text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        key = (source_id, text_hash)
+        previous_chunk_id = seen_text.get(key)
+        if previous_chunk_id:
+            issues.append({
+                "source_document_id": source_id,
+                "chunk_id": chunk_id,
+                "code": "duplicate_chunk_text",
+                "message": f"Passage text duplicates chunk {previous_chunk_id} within the same source.",
+            })
+        else:
+            seen_text[key] = chunk_id
+    return issues
+
+
+def build(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
+    """Incrementally build all stages and publish them only when there are no errors."""
     manifest_rows = read_manifest(manifest_path)
+    bronze_path = output_dir / "bronze_documents.jsonl"
+    silver_path = output_dir / "silver_documents.jsonl"
+    gold_path = output_dir / "gold_chunks.jsonl"
+    try:
+        old_bronze = _by_source(_read_jsonl(bronze_path))
+        old_silver = _by_source(_read_jsonl(silver_path))
+        old_gold = _by_source(_read_jsonl(gold_path))
+    except RuntimeError as exc:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        report = {
+            "status": "failed",
+            "chunking_version": CHUNKING_VERSION,
+            "normalizer_version": NORMALIZER_VERSION,
+            "counts": {},
+            "removed_source_document_ids": [],
+            "errors": [{"code": "cached_stage_invalid", "message": str(exc)}],
+            "warnings": [],
+            "outputs_published": False,
+        }
+        _write_json(output_dir / QUALITY_REPORT_NAME, report)
+        return report
+
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
     bronze: list[dict[str, Any]] = []
     silver: list[dict[str, Any]] = []
     gold: list[dict[str, Any]] = []
-    seen_hashes: set[str] = set()
+    seen_source_ids: set[str] = set()
+    seen_hashes: dict[str, str] = {}
+    valid_manifest_ids: set[str] = set()
+    files_reprocessed = 0
+    files_reused = 0
+    sources_rechunked = 0
+    chunks_reused = 0
+    chunks_rebuilt = 0
 
     for row in manifest_rows:
-        source_id = (row.get("source_document_id") or "").strip()
-        source_file = (row.get("source_file") or "").strip()
+        source_id = str(row.get("source_document_id") or "").strip()
+        source_file = str(row.get("source_file") or "").strip()
         if not source_id or not source_file:
-            bronze.append({**row, "parse_status": "failed", "parse_error": "Missing source_document_id or source_file"})
+            errors.append({
+                "source_document_id": source_id,
+                "source_file": source_file,
+                "code": "missing_manifest_identity",
+                "message": "Manifest rows require both source_document_id and source_file.",
+            })
             continue
+        if source_id in seen_source_ids:
+            errors.append({
+                "source_document_id": source_id,
+                "source_file": source_file,
+                "code": "duplicate_source_document_id",
+                "message": "The manifest contains this source_document_id more than once.",
+            })
+            continue
+        seen_source_ids.add(source_id)
+        valid_manifest_ids.add(source_id)
         path = Path(source_file)
         if not path.is_absolute():
             path = ROOT / path
-        # Keep the manifest path (usually relative) in exports; do not leak a local username/path.
+
         record: dict[str, Any] = {**row, "ingested_at": utc_now()}
         try:
             if not path.is_file():
-                raise FileNotFoundError(f"File not found: {path}")
+                raise FileNotFoundError(f"Source file does not exist: {source_file}")
             digest = sha256_file(path)
-            if digest in seen_hashes:
-                record.update({"content_sha256": digest, "parse_status": "duplicate", "parse_error": "Duplicate content hash"})
-                bronze.append(record)
-                continue
-            seen_hashes.add(digest)
-            raw_text = extract_text(path)
-            record.update({"content_sha256": digest, "raw_text": raw_text, "parse_status": "success", "parse_error": ""})
-            bronze.append(record)
-            clean_text = normalize_text(raw_text)
-            if not clean_text:
-                record.update({"parse_status": "warning", "parse_error": "No extractable text; likely scanned or empty source"})
-                continue
-            normalized = {**row, "content_sha256": digest, "text": clean_text, "quality_status": "ok"}
-            silver.append(normalized)
-            gold.extend(make_chunks(normalized))
-        except Exception as exc:  # Preserve failures in bronze for review.
-            record.update({"parse_status": "failed", "parse_error": str(exc)})
-            bronze.append(record)
+        except Exception as exc:
+            errors.append({
+                "source_document_id": source_id,
+                "source_file": source_file,
+                "code": "source_hash_failed",
+                "message": str(exc),
+            })
+            bronze.append({**record, "parse_status": "failed", "parse_error": str(exc)})
+            continue
 
-    write_jsonl(output_dir / "bronze_documents.jsonl", bronze)
-    write_jsonl(output_dir / "silver_documents.jsonl", silver)
-    write_jsonl(output_dir / "gold_chunks.jsonl", gold)
-    return {"manifest_rows": len(manifest_rows), "bronze": len(bronze), "silver": len(silver), "gold_chunks": len(gold)}
+        duplicate_source_id = seen_hashes.get(digest)
+        if duplicate_source_id and duplicate_source_id != source_id:
+            errors.append({
+                "source_document_id": source_id,
+                "source_file": source_file,
+                "code": "duplicate_source_file",
+                "message": f"The file has the same SHA-256 content as source {duplicate_source_id}.",
+            })
+            bronze.append({
+                **record,
+                "content_sha256": digest,
+                "parse_status": "duplicate",
+                "parse_error": f"Duplicate source content: {duplicate_source_id}",
+            })
+            continue
+        seen_hashes[digest] = source_id
+
+        cached_bronze_rows = old_bronze.get(source_id, [])
+        cached_bronze = cached_bronze_rows[0] if cached_bronze_rows else {}
+        cache_has_extraction = (
+            cached_bronze.get("content_sha256") == digest
+            and cached_bronze.get("parse_status") == "success"
+            and isinstance(cached_bronze.get("raw_text"), str)
+        )
+        cached_page_quality = isinstance(cached_bronze.get("empty_text_pages"), list)
+        if cache_has_extraction:
+            raw_text = str(cached_bronze["raw_text"])
+            empty_text_pages = [int(page) for page in cached_bronze.get("empty_text_pages", [])]
+            files_reused += 1
+            bronze_record = _refresh_metadata(
+                cached_bronze,
+                row,
+                {
+                    "raw_text", "content_sha256", "parse_status", "parse_error",
+                    "empty_text_pages", "page_quality_status", "ingested_at",
+                },
+            )
+            bronze_record["content_sha256"] = digest
+            bronze_record["empty_text_pages"] = empty_text_pages
+            bronze_record["page_quality_status"] = (
+                str(cached_bronze.get("page_quality_status") or "checked")
+                if cached_page_quality else "unknown_legacy_cache"
+            )
+        else:
+            files_reprocessed += 1
+            try:
+                raw_text, empty_text_pages = extract_text_with_quality(path)
+                bronze_record = {
+                    **record,
+                    "content_sha256": digest,
+                    "raw_text": raw_text,
+                    "empty_text_pages": empty_text_pages,
+                    "page_quality_status": "checked",
+                    "parse_status": "success",
+                    "parse_error": "",
+                }
+            except Exception as exc:
+                errors.append({
+                    "source_document_id": source_id,
+                    "source_file": source_file,
+                    "code": "extraction_failed",
+                    "message": str(exc),
+                })
+                bronze.append({
+                    **record,
+                    "content_sha256": digest,
+                    "parse_status": "failed",
+                    "parse_error": str(exc),
+                })
+                continue
+
+        if empty_text_pages:
+            warnings.append({
+                "source_document_id": source_id,
+                "source_file": source_file,
+                "code": "empty_text_pages",
+                "pages": empty_text_pages,
+                "message": "Some PDF pages have no selectable text; verify they are intentionally blank rather than scanned.",
+            })
+        elif bronze_record.get("page_quality_status") == "unknown_legacy_cache":
+            warnings.append({
+                "source_document_id": source_id,
+                "source_file": source_file,
+                "code": "page_quality_not_recorded",
+                "message": "The unchanged source was reused from an older cache that did not record empty PDF pages.",
+            })
+
+        cached_silver_rows = old_silver.get(source_id, [])
+        cached_silver = cached_silver_rows[0] if cached_silver_rows else {}
+        reuse_silver = (
+            cache_has_extraction
+            and cached_silver.get("content_sha256") == digest
+            and cached_silver.get("normalizer_version") == NORMALIZER_VERSION
+            and bool(str(cached_silver.get("text") or "").strip())
+        )
+        if reuse_silver:
+            silver_record = _refresh_metadata(
+                cached_silver,
+                row,
+                {"text", "content_sha256", "quality_status", "normalizer_version"},
+            )
+            silver_record["content_sha256"] = digest
+            silver_text = str(silver_record["text"])
+        else:
+            silver_text = normalize_text(raw_text)
+            if not silver_text:
+                errors.append({
+                    "source_document_id": source_id,
+                    "source_file": source_file,
+                    "code": "empty_extracted_text",
+                    "message": "No extractable text was found in the source file.",
+                })
+                bronze.append({**bronze_record, "parse_status": "warning", "parse_error": "No extractable text"})
+                continue
+            silver_record = {
+                **row,
+                "content_sha256": digest,
+                "text": silver_text,
+                "quality_status": "ok",
+                "normalizer_version": NORMALIZER_VERSION,
+            }
+
+        cached_chunks = old_gold.get(source_id, [])
+        reuse_gold = (
+            reuse_silver
+            and bool(cached_chunks)
+            and all(
+                chunk.get("content_sha256") == digest
+                and (chunk.get("chunking_version") or chunk.get("chunker_version")) == CHUNKING_VERSION
+                and bool(str(chunk.get("text") or "").strip())
+                for chunk in cached_chunks
+            )
+        )
+        if reuse_gold:
+            refreshed_chunks = [
+                _refresh_metadata(
+                    chunk,
+                    row,
+                    {
+                        "chunk_id", "chunk_index", "heading", "section_number", "text",
+                        "word_count", "chunker_version", "chunking_version", "created_at", "content_sha256",
+                        "normalizer_version",
+                    },
+                )
+                for chunk in cached_chunks
+            ]
+            for chunk in refreshed_chunks:
+                chunk["chunker_version"] = CHUNKING_VERSION
+                chunk["chunking_version"] = CHUNKING_VERSION
+            gold.extend(refreshed_chunks)
+            chunks_reused += len(refreshed_chunks)
+        else:
+            if cached_chunks:
+                sources_rechunked += 1
+            silver_for_chunking = {**silver_record, "text": silver_text}
+            generated_chunks = make_chunks(silver_for_chunking)
+            if not generated_chunks:
+                errors.append({
+                    "source_document_id": source_id,
+                    "source_file": source_file,
+                    "code": "empty_gold_output",
+                    "message": "The normalized source produced no gold passages.",
+                })
+            gold.extend(generated_chunks)
+            chunks_rebuilt += len(generated_chunks)
+
+        bronze.append(bronze_record)
+        silver.append(silver_record)
+
+    chunk_issues = _chunk_quality_issues(gold)
+    errors.extend(chunk_issues)
+    removed_sources = sorted(set(old_bronze) - valid_manifest_ids)
+    counts = {
+        "manifest_rows": len(manifest_rows),
+        "sources": len(valid_manifest_ids),
+        "files_reprocessed": files_reprocessed,
+        "files_reused": files_reused,
+        "sources_rechunked": sources_rechunked,
+        "removed_sources": len(removed_sources),
+        "bronze_documents": len(bronze),
+        "silver_documents": len(silver),
+        "gold_chunks": len(gold),
+        "chunks_reused": chunks_reused,
+        "chunks_rebuilt": chunks_rebuilt,
+        "empty_text_pages": sum(len(issue.get("pages", [])) for issue in warnings),
+        "sources_with_unknown_page_quality": sum(
+            1 for issue in warnings if issue.get("code") == "page_quality_not_recorded"
+        ),
+    }
+    report: dict[str, Any] = {
+        "status": "failed" if errors else "completed_with_warnings" if warnings else "success",
+        "chunking_version": CHUNKING_VERSION,
+        "normalizer_version": NORMALIZER_VERSION,
+        "counts": counts,
+        "removed_source_document_ids": removed_sources,
+        "errors": errors,
+        "warnings": warnings,
+        "outputs_published": not errors,
+    }
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if not errors:
+        write_jsonl(bronze_path, bronze)
+        write_jsonl(silver_path, silver)
+        write_jsonl(gold_path, gold)
+    _write_json(output_dir / QUALITY_REPORT_NAME, report)
+    return report
 
 
 def main() -> None:
@@ -208,6 +571,8 @@ def main() -> None:
         )
     counts = build(args.manifest, args.output)
     print(json.dumps(counts, indent=2))
+    if counts["status"] == "failed":
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

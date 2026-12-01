@@ -32,7 +32,7 @@ Do not put your real password in a tracked file.
 
     python -m src.pipeline
 
-The pipeline writes data/processed/bronze_documents.jsonl, silver_documents.jsonl, and gold_chunks.jsonl. It records hashes and parse failures for review. If the output reports zero gold chunks, inspect the manifest paths and PDF text extraction before indexing.
+The pipeline writes data/processed/bronze_documents.jsonl, silver_documents.jsonl, gold_chunks.jsonl, and a quality report at data/processed/pipeline_quality_report.json. It hashes each source and reuses unchanged extraction, normalization, and chunking results. Empty-text PDF pages are warnings; extraction failures, empty sources, and duplicate passages fail the build and keep the previous stage files intact. Review the quality report before indexing.
 
 ## Build or refresh hybrid search
 
@@ -41,7 +41,7 @@ Run these commands once for a new local database, and again after changing sourc
     python -m src.migrate_postgres
     python -m src.index_pgvector
 
-The migration creates the local PostgreSQL schema and pgvector extension. The index command loads or refreshes vectors and full-text data from gold_chunks.jsonl. Docker is not needed when using your installed PostgreSQL service.
+The migration creates or updates the local PostgreSQL schema and pgvector extension. The re-embedding command is `python -m src.index_pgvector`: it loads or refreshes vectors and full-text data from gold_chunks.jsonl, reuses saved vectors, and embeds only chunks with changed passage text, heading, chunking version, or embedding model. It also removes passages and documents deleted from the current corpus. Its output reports how many chunks were embedded and reused. Run this command again after rebuilding the pipeline or changing the embedding model. Docker is not needed when using your installed PostgreSQL service.
 
 If only application code or evaluation questions changed, you do not need to rerun the source pipeline or rebuild the index.
 
