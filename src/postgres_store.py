@@ -159,7 +159,7 @@ class PostgresStore:
         except ImportError as exc:
             raise RuntimeError(
                 "PostgreSQL storage needs its optional packages. Install them with "
-                "`python -m pip install -r requirements-pgvector.txt`."
+                "`python -m pip install -r requirements.txt`."
             ) from exc
 
         self._psycopg = psycopg

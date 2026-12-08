@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
@@ -23,13 +23,16 @@ def list_ollama_models(
             payload = json.loads(response.read().decode("utf-8"))
     except (URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
         raise RuntimeError(f"Could not reach the local Ollama server at {base_url}: {exc}") from exc
-    return sorted(
-        {
-            str(row.get("name", "")).strip()
-            for row in payload.get("models", [])
-            if str(row.get("name", "")).strip()
-        }
-    )
+    if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+        raise RuntimeError("Ollama returned an invalid model-list response.")
+    names = []
+    for row in payload["models"]:
+        if not isinstance(row, dict):
+            raise RuntimeError("Ollama returned an invalid model-list entry.")
+        name = str(row.get("name", "")).strip()
+        if name:
+            names.append(name)
+    return sorted(set(names))
 
 
 def evidence_only_answer(results: list[dict[str, Any]]) -> str:
@@ -40,7 +43,7 @@ def evidence_only_answer(results: list[dict[str, Any]]) -> str:
 
 def _extract_numbered_subsections(text: str) -> list[tuple[str, str]]:
     """Split a provision into numbered subsections while preserving their source text."""
-    subsection_starts = list(re.finditer(r"(?m)^[ \t]*(?:\d+\.\s*)?\((\d+)\)[ \t]*", text))
+    subsection_starts = list(re.finditer(r"(?m)(?:^|(?<=[.;]))[ \t]*(?:\d+\.\s*)?\((\d+)\)(?=[ \t])", text))
     subsections: list[tuple[str, str]] = []
     for index, match in enumerate(subsection_starts):
         end = subsection_starts[index + 1].start() if index + 1 < len(subsection_starts) else len(text)
@@ -146,6 +149,150 @@ def render_explicit_section_answer(results: list[dict[str, Any]]) -> str:
     return "\n\n".join(rendered)
 
 
+def _ollama_json_response(
+    *,
+    prompt: str,
+    model: str,
+    base_url: str,
+    timeout: int,
+    response_schema: dict[str, Any],
+) -> dict[str, Any]:
+    """Call Ollama once and decode its structured JSON response."""
+    payload = json.dumps(
+        {
+            "model": model,
+            "prompt": prompt,
+            "stream": False,
+            "format": response_schema,
+            "options": {"temperature": 0.0, "num_ctx": 8192},
+        }
+    ).encode("utf-8")
+    request = Request(
+        f"{base_url.rstrip('/')}/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            output = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Ollama rejected the request (HTTP {exc.code}): {detail}") from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"Could not reach local Ollama at {base_url}: {exc}") from exc
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise RuntimeError("Ollama returned an unreadable response.") from exc
+
+    if not isinstance(output, dict) or not isinstance(output.get("response"), str):
+        raise RuntimeError("Ollama returned an invalid generation response.")
+    raw_response = output["response"].strip()
+    try:
+        generated = json.loads(raw_response)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("The local model did not return the required structured evidence response.") from exc
+    if not isinstance(generated, dict):
+        raise RuntimeError("The local model did not return the required structured evidence response.")
+    return generated
+
+
+def _validate_bnss35(generated: dict[str, Any]) -> dict[str, str]:
+    """Validate all required BNSS section 35 content, returning cleaned fields."""
+    fields = {
+        "arrest_grounds": "When police may arrest without a warrant",
+        "over_seven_years_ground": "Separate ground for offences punishable above seven years or with death",
+        "up_to_seven_years_conditions": "Conditions for offences punishable below or up to seven years",
+        "notice_rule": "When police must issue a notice",
+    }
+    values: dict[str, str] = {}
+    for key in fields:
+        value = generated.get(key)
+        if not isinstance(value, str) or not value.strip() or MODEL_EVIDENCE_MARKER_RE.search(value):
+            raise ValueError("The local model omitted or corrupted a required BNSS section 35 answer field.")
+        values[key] = value.strip()
+    threshold = values["up_to_seven_years_conditions"].casefold()
+    over_threshold = values["over_seven_years_ground"].casefold()
+    arrest = values["arrest_grounds"].casefold()
+    notice = values["notice_rule"].casefold()
+    if (not re.search(r"less than seven|below seven", threshold)
+        or not re.search(r"extend(?:s|ing)? to seven|up to seven", threshold)
+        or not re.search(r"reason(?:able)? to believe", threshold)
+        or "necessary" not in threshold
+        or not re.search(r"reason.{0,20}(?:in writing|written)|written reason|record.{0,20}in writing", threshold + " " + arrest)):
+        raise ValueError("The local model omitted a key arrest threshold or condition from BNSS section 35.")
+    if (not re.search(r"more than seven|over seven|exceed(?:s|ing)? seven", over_threshold)
+        or not re.search(r"death", over_threshold)
+        or not re.search(r"credible information", over_threshold)
+        or not re.search(r"reason(?:able)? to believe", over_threshold)):
+        raise ValueError("The local model omitted the separate over-seven-years/death arrest ground from BNSS section 35.")
+    has_subsection_one = bool(re.search(r"sub[ -]?section\s*\(?1\)?|\(1\)", notice))
+    has_arrest_unneeded = bool(re.search(r"not (?:be )?(?:required|necessary|needed)|unnecessary", notice))
+    if "notice" not in notice or "arrest" not in notice or not has_subsection_one or not has_arrest_unneeded:
+        raise ValueError("The local model misstated when BNSS section 35 requires a notice.")
+    return values
+
+
+def _bnss35_notice_effects(source_text: str) -> str:
+    """Render notice consequences only when retrieved subsections (4)-(6) support them."""
+    text = re.sub(r"\s+", " ", source_text).casefold()
+    required_source_phrases = (
+        "duty of that person to comply",
+        "he shall not be arrested",
+        "fails to comply",
+        "unwilling to identify himself",
+        "subject to such orders as may have been passed by a competent court",
+    )
+    if not all(phrase in text for phrase in required_source_phrases):
+        raise RuntimeError(
+            "Retrieved BNSS section 35 text does not contain complete notice subsections (4)-(6); "
+            "the notice summary was omitted. Review the source passage."
+        )
+    return (
+        "A person served with a notice must comply. While the person complies and continues to comply, "
+        "they must not be arrested for the offence named in the notice unless the officer records reasons "
+        "for the opinion that they ought to be arrested. If the person fails to comply or is unwilling to identify "
+        "themselves, police may arrest for the offence named in the notice, subject to any competent court orders."
+    )
+
+
+def render_bnss35_answer(source_text: str, evidence_marker: str = "[E1]") -> str:
+    """Build non-overlapping BNSS section 35 summaries from verified source clauses."""
+    text = re.sub(r"\s+", " ", source_text)
+    text = re.sub(r"\(\s+", "(", text)
+    normalized = text.casefold()
+    required = {
+        "presence ground": "who commits, in the presence of a police officer, a cognizable offence",
+        "over-seven ground": "more than seven years",
+        "death ground": "death sentence",
+        "reason to believe": "reason to believe",
+        "arrest necessity": "such arrest is necessary",
+        "written reasons": "his reasons in writing",
+        "necessity examples": "presence in the court whenever required cannot be ensured",
+        "notice rule": "arrest of a person is not required under sub-section (1)",
+        "age safeguard": "above sixty years of age",
+        "infirm safeguard": "such person is infirm",
+        "prior permission": "prior permission of an officer not below the rank of deputy superintendent of police",
+    }
+    missing = [label for label, phrase in required.items() if phrase not in normalized]
+    if missing:
+        raise RuntimeError(
+            "Retrieved BNSS section 35 text is incomplete for a structured summary (missing "
+            + ", ".join(missing)
+            + "). Review the source passage."
+        )
+    notice_effects = _bnss35_notice_effects(source_text)
+    fields = [
+        ("Other arrest grounds", "A police officer may arrest without warrant a person who commits a cognizable offence in the officer's presence. Section 35(1)(d)–(j) also lists a proclaimed offender; a person reasonably suspected in connection with stolen property; obstruction or escape from lawful custody; suspected desertion from the Armed Forces; specified extradition-related foreign conduct; breach of certain released-convict rules; and a valid arrest requisition from another police officer."),
+        ("Offences punishable with less than or up to seven years", "There must be a reasonable complaint, credible information, or reasonable suspicion concerning a cognizable offence punishable with less than seven years or up to seven years. The officer must have reason to believe the person committed it and be satisfied arrest is necessary for at least one listed purpose: preventing another offence, proper investigation, preventing loss or tampering with evidence, preventing witness inducement or intimidation, or ensuring court attendance. The officer must record reasons for arrest in writing; if arrest is not required, reasons for not arresting must also be recorded."),
+        ("Separate ground: more than seven years or death", "For a cognizable offence punishable with more than seven years or with death, credible information and the officer's reason to believe that the person committed the offence are required."),
+        ("Special safeguard for certain people", "For an offence punishable with less than three years, a person who is infirm or over 60 cannot be arrested without prior permission from an officer at least at Deputy Superintendent of Police rank."),
+        ("Notice and its effects", notice_effects),
+    ]
+    return "\n\n".join(
+        ["**Statutory summary from the retrieved BNSS §35 text. Verify against the official source.**"]
+        + [f"**{label}:** {body} {evidence_marker}" for label, body in fields]
+    )
+
+
 def ask_ollama(
     question: str,
     results: list[dict[str, Any]],
@@ -158,11 +305,24 @@ def ask_ollama(
     if any(str(row.get("comparison_topic") or "").strip() for row in results):
         return render_mapped_comparison(results)
 
-    is_bnss_section_35 = (
-        len(results) == 1
-        and str(results[0].get("source_document_id") or "") == "bnss-2023"
-        and str(results[0].get("requested_section_number") or results[0].get("section_number") or "") == "35"
+    bnss35_row = next(
+        (
+            row for row in results
+            if str(row.get("source_document_id") or "") == "bnss-2023"
+            and str(row.get("requested_section_number") or row.get("section_number") or "") == "35"
+        ),
+        None,
     )
+    is_bnss35_arrest_question = bool(
+        bnss35_row
+        and re.search(r"\b(arrest|arrested|warrant|seven years|7 years|notice)\b", question, re.IGNORECASE)
+    )
+    if is_bnss35_arrest_question:
+        # Use the complete section passage as the sole evidence item so citations remain aligned.
+        results = [bnss35_row]
+    is_bnss_section_35 = bool(is_bnss35_arrest_question)
+    if is_bnss_section_35:
+        return render_bnss35_answer(str(results[0].get("text") or ""), "[E1]")
     evidence_parts = []
     for i, row in enumerate(results, start=1):
         cite = row.get("official_title") or row.get("title") or row.get("source_document_id") or "Source"
@@ -178,29 +338,31 @@ def ask_ollama(
             "type": "object",
             "properties": {
                 "arrest_grounds": {"type": "string", "minLength": 1},
+                "over_seven_years_ground": {"type": "string", "minLength": 1},
                 "up_to_seven_years_conditions": {"type": "string", "minLength": 1},
                 "notice_rule": {"type": "string", "minLength": 1},
-                "notice_effects": {"type": "string", "minLength": 1},
             },
             "required": [
                 "arrest_grounds",
+                "over_seven_years_ground",
                 "up_to_seven_years_conditions",
                 "notice_rule",
-                "notice_effects",
             ],
             "additionalProperties": False,
         }
         response_instructions = (
-            "Return a JSON object with the four required fields. Keep arrest grounds separate from notice rules. "
+            "Return a JSON object with the required fields. Keep arrest grounds separate from notice rules. "
             "In arrest_grounds, include (a) the cognizable offence committed in the officer's presence and briefly "
             "list the other distinct grounds in (d)-(j), including proclaimed offender, suspected stolen property, "
             "obstruction or escape, desertion, foreign conduct, released-convict rule breaches, and police requisitions. "
+            "In over_seven_years_ground, separately state subsection (1)(c): credible information, an offence "
+            "punishable with more than seven years or death, and reason to believe the person committed it. "
             "In up_to_seven_years_conditions, state both the less-than-seven-years and extend-to-seven-years "
             "scope, the reason-to-believe and necessity requirements, and written reasons. In notice_rule, use "
             "the exact rule that notice is issued when arrest is not required under subsection (1); do not describe "
             "offences over seven years, proclaimed-offender status, obstruction, or desertion as notice triggers. "
-            "In notice_effects, state the effect of complying and the consequence of failure or unwillingness to "
-            "identify oneself. Do not write citation markers; the application adds them. Return only JSON."
+            "Do not include a notice_effects field; the application renders notice consequences directly from the statute. "
+            "Do not write citation markers; the application adds them. Return only JSON."
         )
         explicit_section_instruction = (
             "This is BNSS section 35. Subsection (1)(b) covers offences punishable with less than seven years "
@@ -260,76 +422,59 @@ Question: {question}
 Evidence:
 {chr(10).join(evidence_parts)}
 """
-    payload = json.dumps(
-        {
-            "model": model,
-            "prompt": prompt,
-            "stream": False,
-            "format": response_schema,
-            "options": {"temperature": 0.0},
-        }
-    ).encode("utf-8")
-    request = Request(f"{base_url.rstrip('/')}/api/generate", data=payload, headers={"Content-Type": "application/json"})
-    try:
-        with urlopen(request, timeout=timeout) as response:
-            output = json.loads(response.read().decode("utf-8"))
-    except (URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-        raise RuntimeError(f"Could not reach local Ollama at {base_url}: {exc}") from exc
+    generated = _ollama_json_response(
+        prompt=prompt,
+        model=model,
+        base_url=base_url,
+        timeout=timeout,
+        response_schema=response_schema,
+    )
+    if is_bnss_section_35:
+        try:
+            _validate_bnss35(generated)
+        except ValueError as first_error:
+            repair_reason = str(first_error)
+        else:
+            repair_reason = ""
+    else:
+        repair_reason = ""
+    if is_bnss_section_35 and repair_reason:
+        repair_prompt = prompt + """
 
-    raw_response = str(output.get("response", "")).strip() if isinstance(output, dict) else ""
-    try:
-        generated = json.loads(raw_response)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError("The local model did not return the required structured evidence response.") from exc
-    if not isinstance(generated, dict):
-        raise RuntimeError("The local model did not return the required structured evidence response.")
+Your previous JSON draft failed validation: {repair_reason}
+Regenerate the entire object, still as JSON only.
+Do not omit any field. The field up_to_seven_years_conditions MUST explicitly contain all four phrases or their exact meaning:
+less than seven years, extend to seven years, reason to believe, and arrest necessary with reasons in writing.
+The field over_seven_years_ground MUST state the separate subsection (1)(c) ground: credible information, punishment over seven years or death, and reason to believe the person committed it.
+The field notice_rule MUST say notice is issued when arrest is not required or necessary under subsection (1).
+Do not include notice_effects; the application adds this from the retrieved statutory text.
+Use only the supplied section text.
+""".format(repair_reason=repair_reason)
+        generated = _ollama_json_response(
+            prompt=repair_prompt,
+            model=model,
+            base_url=base_url,
+            timeout=timeout,
+            response_schema=response_schema,
+        )
 
     if is_bnss_section_35:
         fields = {
             "arrest_grounds": "When police may arrest without a warrant",
+            "over_seven_years_ground": "Separate arrest ground for offences punishable above seven years or with death",
             "up_to_seven_years_conditions": "Conditions for offences punishable below or up to seven years",
             "notice_rule": "When police must issue a notice",
-            "notice_effects": "What happens after notice",
         }
-        values: dict[str, str] = {}
-        for key in fields:
-            value = generated.get(key)
-            if not isinstance(value, str) or not value.strip() or MODEL_EVIDENCE_MARKER_RE.search(value):
-                raise RuntimeError("The local model omitted or corrupted a required BNSS section 35 answer field.")
-            values[key] = value.strip()
-
-        threshold_text = values["up_to_seven_years_conditions"].casefold()
-        arrest_text = values["arrest_grounds"].casefold()
-        notice_text = values["notice_rule"].casefold()
-        notice_effects = values["notice_effects"].casefold()
-        if (
-            "less than seven" not in threshold_text
-            or "extend to seven" not in threshold_text
-            or "reason to believe" not in threshold_text
-            or "necessary" not in threshold_text
-            or not any(
-                phrase in f"{threshold_text} {arrest_text}"
-                for phrase in ("reasons in writing", "written reasons", "recorded in writing")
-            )
-        ):
-            raise RuntimeError("The local model omitted a key arrest threshold or condition from BNSS section 35.")
-        notice_rule_matches = re.search(
-            r"arrest.{0,80}not required.{0,80}sub-?section\s*\(?1\)?",
-            notice_text,
-        )
-        if not notice_rule_matches or "in all cases" not in notice_text:
-            raise RuntimeError("The local model misstated when BNSS section 35 requires a notice.")
-        if (
-            "comply" not in notice_effects
-            or "not be arrested" not in notice_effects
-            or not any(term in notice_effects for term in ("fail to comply", "fails to comply", "failure to comply"))
-            or "court" not in notice_effects
-        ):
-            raise RuntimeError("The local model omitted a required notice-compliance consequence from BNSS section 35.")
+        try:
+            values = _validate_bnss35(generated)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
 
         evidence_markers = " ".join(f"[E{index}]" for index in range(1, len(results) + 1))
         rendered = ["**Local model summary draft. Verify every point against the retrieved section below.**"]
         rendered.extend(f"**{label}:** {values[key]} {evidence_markers}" for key, label in fields.items())
+        notice_effects = _bnss35_notice_effects(str(results[0].get("text") or ""))
+        rendered.append(f"**What happens after notice:** {notice_effects} {evidence_markers}")
         return "\n\n".join(rendered)
 
     if not isinstance(generated.get("claims"), list):

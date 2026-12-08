@@ -222,9 +222,9 @@ def main() -> None:
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument(
         "--retrieval-mode",
-        choices=("hybrid", "pgvector", "embeddings", "lexical", "auto"),
+        choices=("hybrid", "pgvector"),
         default="hybrid",
-        help="Hybrid uses PostgreSQL vector and full-text search. Legacy modes are for development comparisons.",
+        help="Hybrid combines PostgreSQL vector and full-text search; pgvector is dense-only.",
     )
     parser.add_argument("--check-groundedness", action="store_true", help="Generate in-scope answers with Ollama and estimate claim support.")
     parser.add_argument("--ollama-model", default="qwen3.5:4b")

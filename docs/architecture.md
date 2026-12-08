@@ -55,6 +55,6 @@ The Streamlit app and evaluator both call `src/retrieval_service.py`; they do no
 
 - PostgreSQL is installed and run locally; Docker is not required.
 - The first embedding run downloads the configured SentenceTransformers model. Later runs reuse the local model cache and stored vectors.
-- Ollama is optional and local. The default answer model is `qwen2.5:3b` if installed.
+- Ollama is optional and local. The default answer model is `qwen3.5:4b` if installed.
 - The project logs raw questions and answers locally. Do not enter private client facts.
-- `embeddings` and `lexical` modes are developer comparisons; hybrid is the primary app and evaluator mode.
+- Hybrid is the supported application and evaluation mode. The low-level lexical and dense helpers remain internal implementation details and are not exposed as user-facing backends.

@@ -46,7 +46,7 @@ The app and evaluator use the same retrieval service and confidence gate. See [d
 |---|---|
 | `src/pipeline.py` | Extracts, normalizes, chunks, and checks source documents. |
 | `src/index_pgvector.py` | Embeds changed passages and refreshes the PostgreSQL search index. |
-| `src/retrieval.py` and `src/hybrid_retrieval.py` | Vector, full-text, and hybrid search backends. |
+| `src/retrieval.py` and `src/hybrid_retrieval.py` | PostgreSQL vector, full-text, and hybrid search implementation. |
 | `src/section_retrieval.py` | Puts an explicitly requested section from a named Act at the top of retrieval results. |
 | `src/retrieval_service.py` | Shared retrieval, scope checks, confidence gate, and query logging used by the app and evaluator. |
 | `src/comparison_retrieval.py`, `config/comparison_topic_sections.json` | Curated section coverage for explicit comparison questions; keeps mapped provisions together and reports missing topics. |
@@ -75,7 +75,7 @@ Open PowerShell in the project folder and install the Python dependencies:
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements-pgvector.txt
+python -m pip install -r requirements.txt
 ```
 
 The first use of the embedding model may show a Hugging Face warning about an unauthenticated download. It is normally informational; no token is needed for the current model. A `HF_TOKEN` can help with Hub rate limits.

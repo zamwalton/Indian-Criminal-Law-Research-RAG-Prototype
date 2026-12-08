@@ -102,7 +102,7 @@ Evidence-marker validation remains enabled for generated drafts. The optional cl
 
 ## Routine commands
 
-For a first setup, install requirements-pgvector.txt, create the schema, and build the corpus/index. For later use, start PostgreSQL and launch Streamlit. Rerun src.pipeline and src.index_pgvector only after changing source files or the manifest.
+For a first setup, install requirements.txt, create the schema, and build the corpus/index. For later use, start PostgreSQL and launch Streamlit. Rerun src.pipeline and src.index_pgvector only after changing source files or the manifest.
 
 ## Cost boundary
 

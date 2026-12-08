@@ -1,4 +1,0 @@
--r requirements.txt
-sentence-transformers>=3,<6
-psycopg[binary]>=3.2,<4
-pgvector>=0.4,<1

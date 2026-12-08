@@ -140,7 +140,7 @@ def main() -> None:
     parser.add_argument("--chunks", type=Path, default=DEFAULT_CHUNKS)
     parser.add_argument("--questions", type=Path, default=DEFAULT_QUESTIONS)
     parser.add_argument("--top-k", type=int, default=5)
-    parser.add_argument("--retrieval-mode", choices=("hybrid", "pgvector", "embeddings", "lexical"), default="hybrid")
+    parser.add_argument("--retrieval-mode", choices=("hybrid", "pgvector"), default="hybrid")
     parser.add_argument("--minimum-answer-precision", type=float, default=0.95)
     parser.add_argument("--minimum-abstain-precision", type=float, default=0.80)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)

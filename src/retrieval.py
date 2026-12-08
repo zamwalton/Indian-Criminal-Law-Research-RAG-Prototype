@@ -455,7 +455,7 @@ class PgVectorRetriever:
         except ImportError as exc:
             raise RuntimeError(
                 "pgvector mode needs its optional packages. Install them with "
-                "`python -m pip install -r requirements-pgvector.txt`."
+                "`python -m pip install -r requirements.txt`."
             ) from exc
         except Exception as exc:
             raise RuntimeError(f"Could not load pgvector's Python packages: {exc}") from exc
@@ -476,7 +476,7 @@ class PgVectorRetriever:
         except ImportError as exc:
             raise RuntimeError(
                 "pgvector mode needs its optional packages. Install them with "
-                "`python -m pip install -r requirements-pgvector.txt`."
+                "`python -m pip install -r requirements.txt`."
             ) from exc
         except Exception as exc:
             raise RuntimeError(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -59,16 +58,7 @@ if not chunks:
 with st.sidebar:
     st.header("Search settings")
     mode = "hybrid"
-    developer_mode = os.environ.get("LAWRAG_DEV_MODE", "").strip().lower() in {"1", "true", "yes"}
-    if developer_mode:
-        st.caption("Developer mode: FAISS and BM25 are deprecated comparison backends.")
-        mode = st.selectbox(
-            "Developer retrieval backend",
-            ["hybrid", "pgvector", "embeddings", "lexical"],
-            help="Hybrid is the standard path. Other modes remain for local comparisons.",
-        )
-    else:
-        st.caption("Hybrid search combines PostgreSQL vector search with full-text search.")
+    st.caption("Hybrid search combines PostgreSQL vector search with full-text search.")
     top_k = st.slider("Evidence passages", min_value=1, max_value=10, value=5)
     generate = st.checkbox(
         "Generate an answer with local Ollama",
@@ -109,10 +99,7 @@ with st.sidebar:
 
 corpus_types = sorted({str(row.get("document_type", "unknown")) for row in chunks})
 st.caption(f"Indexed {len(chunks)} passages · source types: {', '.join(corpus_types)}")
-if mode in {"hybrid", "pgvector"}:
-    st.caption("Questions, retrieval results, and displayed answers are logged in your local PostgreSQL database. Avoid entering private client details.")
-else:
-    st.caption("Developer comparison backends do not save query logs. Avoid entering private client details.")
+st.caption("Questions, retrieval results, and displayed answers are logged in your local PostgreSQL database. Avoid entering private client details.")
 question = st.text_area("Research question", placeholder="Example: What does the supplied corpus say about arrest procedure?", height=100)
 
 if st.button("Search sources", type="primary", disabled=not question.strip()):
