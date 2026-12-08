@@ -279,24 +279,11 @@ class RetrievalService:
                     warning=f"{exc} Review the retrieved passages below.",
                 )
             else:
-                groundedness: dict[str, Any] | None = None
-                warning: str | None = None
-                if check_groundedness:
-                    try:
-                        groundedness = check_claim_groundedness(
-                            answer_text,
-                            retrieval.accepted_chunks,
-                            model=model,
-                            timeout=groundedness_timeout,
-                        )
-                    except Exception as exc:
-                        groundedness = {"status": "error", "reason": str(exc)}
-                        warning = f"The optional claim-support check could not complete: {exc}"
                 answer = AnswerResult(
                     text=answer_text,
-                    warning=warning,
+                    warning=None,
                     generated=False,
-                    groundedness=groundedness,
+                    groundedness=None,
                 )
         elif retrieval.explicit_section_required:
             try:
@@ -323,7 +310,9 @@ class RetrievalService:
                         warning = f"The local model summary was omitted: {exc}. Showing the requested section text instead."
 
                 groundedness = None
-                if check_groundedness:
+                # Only assess a summary that Ollama actually generated. If it failed,
+                # the exact section fallback is evidence, not a claims list.
+                if check_groundedness and generated:
                     try:
                         groundedness = check_claim_groundedness(
                             answer_text,

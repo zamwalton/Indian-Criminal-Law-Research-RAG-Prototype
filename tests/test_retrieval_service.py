@@ -294,6 +294,29 @@ class RetrievalServiceTests(unittest.TestCase):
         self.assertEqual(answer.groundedness, check)
         self.assertEqual(store.completed["groundedness"], check)
 
+    def test_exact_section_fallback_skips_groundedness(self) -> None:
+        """Do not send source-only fallback text to the claims checker."""
+        service = RetrievalService(self.chunks, mode="embeddings", retriever=FakeRetriever(self.chunks))
+        retrieval = service.retrieve("Explain BNS section 303")
+
+        with patch(
+            "src.retrieval_service.ask_ollama",
+            side_effect=RuntimeError("structured response unavailable"),
+        ), patch(
+            "src.retrieval_service.check_claim_groundedness",
+            side_effect=AssertionError("fallback text must not be checked"),
+        ):
+            answer = service.answer(
+                "Explain BNS section 303",
+                retrieval,
+                generate=True,
+                check_groundedness=True,
+            )
+
+        self.assertFalse(answer.generated)
+        self.assertIsNone(answer.groundedness)
+        self.assertIn("section text", (answer.warning or "").casefold())
+
 
 if __name__ == "__main__":
     unittest.main()
