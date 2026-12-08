@@ -86,6 +86,25 @@ def embedding_dimension(encoder: Any) -> int | None:
     return encoder.get_sentence_embedding_dimension()
 
 
+def embedding_as_float_list(embedding: Any) -> list[float]:
+    """Normalize stored pgvector, NumPy, or sequence values for index reuse."""
+    to_list = getattr(embedding, "to_list", None)
+    if callable(to_list):
+        embedding = to_list()
+    else:
+        tolist = getattr(embedding, "tolist", None)
+        if callable(tolist):
+            embedding = tolist()
+    if isinstance(embedding, (str, bytes, bytearray)):
+        raise TypeError(f"Stored embedding has unsupported type {type(embedding).__name__}.")
+    try:
+        return [float(value) for value in embedding]
+    except TypeError as exc:
+        raise TypeError(
+            f"Stored embedding has unsupported type {type(embedding).__name__}; expected a vector-like value."
+        ) from exc
+
+
 def normalize_law_name(words: list[str]) -> str:
     normalized = [
         word for word in words
@@ -515,7 +534,7 @@ class PgVectorRetriever:
             if chunk_id in new_vectors:
                 all_vectors.append(new_vectors[chunk_id])
             else:
-                all_vectors.append([float(value) for value in states[chunk_id]["embedding"]])
+                all_vectors.append(embedding_as_float_list(states[chunk_id]["embedding"]))
         self.index_write_stats = self.store.upsert_corpus(
             self.chunks,
             all_vectors,

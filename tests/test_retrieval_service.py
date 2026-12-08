@@ -36,6 +36,21 @@ class FakeRetriever:
         return selected[:top_k]
 
 
+class FakeQueryStore:
+    """Capture persisted query and answer records without PostgreSQL."""
+
+    def __init__(self) -> None:
+        self.created: dict | None = None
+        self.completed: dict | None = None
+
+    def create_query_log(self, **values: dict) -> int:
+        self.created = values
+        return 42
+
+    def complete_query_log(self, query_log_id: int, **values: dict) -> None:
+        self.completed = {"query_log_id": query_log_id, **values}
+
+
 class RetrievalServiceTests(unittest.TestCase):
     """Check shared filtering, confidence gating, and answer orchestration."""
 
@@ -221,13 +236,63 @@ class RetrievalServiceTests(unittest.TestCase):
     def test_model_failure_is_reported_without_returning_a_draft(self) -> None:
         """Keep the retrieved evidence available when the optional model fails."""
         service = RetrievalService(self.chunks, mode="embeddings", retriever=FakeRetriever(self.chunks))
-        retrieval = service.retrieve("Explain BNS section 303")
+        query = "Explain the theft rule in the supplied corpus."
+        retrieval = service.retrieve(query)
 
         with patch("src.retrieval_service.ask_ollama", side_effect=RuntimeError("Ollama unavailable")):
-            answer = service.answer("Explain BNS section 303", retrieval, generate=True)
+            answer = service.answer(query, retrieval, generate=True)
 
         self.assertIsNone(answer.text)
         self.assertIn("Ollama unavailable", answer.warning or "")
+
+    def test_retrieval_and_answer_are_saved_to_query_log(self) -> None:
+        retriever = FakeRetriever(self.chunks)
+        store = FakeQueryStore()
+        retriever.store = store
+        service = RetrievalService(self.chunks, mode="embeddings", retriever=retriever, query_origin="app")
+
+        retrieval = service.retrieve("Explain BNS section 303", {"top_k": 1})
+        answer = service.answer("Explain BNS section 303", retrieval)
+
+        self.assertEqual(retrieval.query_log_id, 42)
+        self.assertEqual(store.created["query"], "Explain BNS section 303")
+        self.assertEqual(store.created["filters"]["top_k"], 1)
+        self.assertEqual(store.created["ranked_chunks"][0]["chunk_id"], "bns-303")
+        self.assertEqual(store.created["query_origin"], "app")
+        self.assertEqual(store.completed["query_log_id"], 42)
+        self.assertEqual(store.completed["answer"], answer.text)
+
+    def test_scope_abstention_is_saved_as_the_answer(self) -> None:
+        retriever = FakeRetriever(self.chunks)
+        store = FakeQueryStore()
+        retriever.store = store
+        service = RetrievalService(self.chunks, mode="embeddings", retriever=retriever)
+
+        result = service.retrieve("What are the latest income tax rates?")
+
+        self.assertEqual(result.gate_decision, "abstain")
+        self.assertEqual(store.completed["answer"], result.scope_warning)
+
+    def test_optional_groundedness_is_attached_to_answer_log(self) -> None:
+        retriever = FakeRetriever(self.chunks)
+        store = FakeQueryStore()
+        retriever.store = store
+        service = RetrievalService(self.chunks, mode="embeddings", retriever=retriever)
+        retrieval = service.retrieve("Explain BNS section 303")
+        check = {"status": "checked", "claim_count": 1, "supported_claim_count": 1, "groundedness_rate": 1.0}
+
+        with patch("src.retrieval_service.ask_ollama", return_value="A supported answer [E1]."), patch(
+            "src.retrieval_service.check_claim_groundedness", return_value=check
+        ):
+            answer = service.answer(
+                "Explain BNS section 303",
+                retrieval,
+                generate=True,
+                check_groundedness=True,
+            )
+
+        self.assertEqual(answer.groundedness, check)
+        self.assertEqual(store.completed["groundedness"], check)
 
 
 if __name__ == "__main__":

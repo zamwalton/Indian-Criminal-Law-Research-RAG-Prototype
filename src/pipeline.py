@@ -17,8 +17,9 @@ from typing import Any, Iterable
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = ROOT / "data" / "manifest.csv"
 DEFAULT_OUTPUT = ROOT / "data" / "processed"
+EXTRACTOR_VERSION = "pdf-page-layout-v3"
 CHUNKING_VERSION = "legal-units-v3"
-NORMALIZER_VERSION = "text-normalization-v1"
+NORMALIZER_VERSION = "text-normalization-v2"
 QUALITY_REPORT_NAME = "pipeline_quality_report.json"
 
 
@@ -52,12 +53,64 @@ def extract_text_with_quality(path: Path) -> tuple[str, list[int]]:
         page_texts: list[str] = []
         empty_pages: list[int] = []
         for page_number, page in enumerate(reader.pages, start=1):
-            page_text = page.extract_text() or ""
+            page_text = _extract_pdf_page(page)
             if not page_text.strip():
                 empty_pages.append(page_number)
             page_texts.append(page_text)
         return "\n\n".join(page_texts), empty_pages
     raise ValueError(f"Unsupported source file type: {suffix or '(none)'}")
+
+
+def _extract_pdf_page(page: Any) -> str:
+    """Extract a page and drop short marginal section labels when a side column exists."""
+    from pypdf import mult
+
+    fragments: list[tuple[str, float]] = []
+
+    def collect_text(text: str, user_matrix: Any, text_matrix: Any, _font: Any, _size: float) -> None:
+        position = mult(text_matrix, user_matrix)
+        fragments.append((text, float(position[4])))
+
+    page.extract_text(visitor_text=collect_text)
+    if not any(text.strip() for text, _ in fragments):
+        return _clean_pdf_page_text(page.extract_text() or "")
+
+    width = float(page.mediabox.width)
+    long_line_positions = [x for text, x in fragments if len(text.strip()) >= 60]
+    if long_line_positions:
+        body_left = min(long_line_positions)
+        cutoff = body_left - 15.0
+        marginal_fragments = [
+            text.strip()
+            for text, x in fragments
+            if x < cutoff and text.strip()
+        ]
+        has_short_marginal_headings = (
+            body_left > width * 0.32
+            and len(marginal_fragments) >= 3
+            and all(len(text) <= 35 for text in marginal_fragments)
+        )
+        if has_short_marginal_headings:
+            fragments = [(text, x) for text, x in fragments if x >= cutoff]
+
+    page_text = "".join(text for text, _ in fragments)
+    return _clean_pdf_page_text(page_text)
+
+
+def _clean_pdf_page_text(text: str) -> str:
+    """Remove Gazette running matter, page artifacts, and common glyph losses."""
+    text = re.sub(
+        r"(?i)(?:\bSec\.\s*\d+\]\s*)?\b(?:THE|HE)\s+GAZETTE\s+OF\s+INDIA\s+EXTRAORDINARY[^\n]*",
+        "",
+        text,
+    )
+    text = re.sub(r"(?i)\bSec\.\s*\d+\]\s*(?=(?:THE|HE)\s+GAZETTE)", "", text)
+    text = re.sub(r"(?m)^\s*\d{1,4}\s*$", "", text)
+    text = re.sub(r"(?i)\bWhen\s+police\s+may\s+arrest\s+without\s+warrant\.?", "", text)
+    text = re.sub(r"(?m)^\s*[-_]{3,}\s*$", "", text)
+    text = re.sub(r"(?<=\w)\s*\uFFFD\s*(?=s\b)", "’", text)
+    text = re.sub(r"(?<=\.)\uFFFD(?=[A-Z])", "—", text)
+    return text
 
 
 def extract_text(path: Path) -> str:
@@ -301,6 +354,7 @@ def build(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
         output_dir.mkdir(parents=True, exist_ok=True)
         report = {
             "status": "failed",
+            "extractor_version": EXTRACTOR_VERSION,
             "chunking_version": CHUNKING_VERSION,
             "normalizer_version": NORMALIZER_VERSION,
             "counts": {},
@@ -389,6 +443,7 @@ def build(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
             cached_bronze.get("content_sha256") == digest
             and cached_bronze.get("parse_status") == "success"
             and isinstance(cached_bronze.get("raw_text"), str)
+            and cached_bronze.get("extractor_version") == EXTRACTOR_VERSION
         )
         cached_page_quality = isinstance(cached_bronze.get("empty_text_pages"), list)
         if cache_has_extraction:
@@ -400,10 +455,11 @@ def build(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
                 row,
                 {
                     "raw_text", "content_sha256", "parse_status", "parse_error",
-                    "empty_text_pages", "page_quality_status", "ingested_at",
+                    "empty_text_pages", "page_quality_status", "extractor_version", "ingested_at",
                 },
             )
             bronze_record["content_sha256"] = digest
+            bronze_record["extractor_version"] = EXTRACTOR_VERSION
             bronze_record["empty_text_pages"] = empty_text_pages
             bronze_record["page_quality_status"] = (
                 str(cached_bronze.get("page_quality_status") or "checked")
@@ -416,6 +472,7 @@ def build(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
                 bronze_record = {
                     **record,
                     "content_sha256": digest,
+                    "extractor_version": EXTRACTOR_VERSION,
                     "raw_text": raw_text,
                     "empty_text_pages": empty_text_pages,
                     "page_quality_status": "checked",
@@ -451,6 +508,15 @@ def build(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
                 "source_file": source_file,
                 "code": "page_quality_not_recorded",
                 "message": "The unchanged source was reused from an older cache that did not record empty PDF pages.",
+            })
+        replacement_characters = str(bronze_record.get("raw_text") or "").count("\uFFFD")
+        if replacement_characters:
+            warnings.append({
+                "source_document_id": source_id,
+                "source_file": source_file,
+                "code": "unmapped_pdf_characters",
+                "count": replacement_characters,
+                "message": "Some source glyphs could not be mapped to Unicode; verify affected passages against the official PDF.",
             })
 
         cached_silver_rows = old_silver.get(source_id, [])
@@ -557,6 +623,7 @@ def build(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
     }
     report: dict[str, Any] = {
         "status": "failed" if errors else "completed_with_warnings" if warnings else "success",
+        "extractor_version": EXTRACTOR_VERSION,
         "chunking_version": CHUNKING_VERSION,
         "normalizer_version": NORMALIZER_VERSION,
         "counts": counts,

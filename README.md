@@ -1,81 +1,260 @@
-# Indian Criminal Law Research RAG Prototype
+# Indian Criminal Law Research Assistant
 
-A local educational prototype that builds a searchable corpus from reviewed Indian criminal-law source files. It shows retrieved passages with their source metadata and can optionally draft an answer with a local Ollama model. It is not legal advice and does not establish whether a source remains current or good law.
+Educational prototype for searching a reviewed local corpus of Indian criminal-law sources. It shows source passages and can optionally draft an answer with a local Ollama model. It is not legal advice and cannot confirm that a law is current, complete, or binding.
 
-## Architecture and cost
+## What the project does
 
-The core project runs on your computer and requires no cloud service, hosted database, or paid model API.
+1. Reads reviewed PDF files listed in `data/manifest.csv`.
+2. Extracts and normalizes their text, then splits it into searchable legal passages.
+3. Stores passages and vectors in local PostgreSQL with pgvector. Hybrid search combines vector similarity with PostgreSQL full-text search.
+4. Applies corpus-scope and confidence checks before showing evidence. Explicit comparison questions can use a curated topic-to-section map to retrieve all mapped provisions together.
+5. Shows the retrieved passages directly. If enabled, a local Ollama model returns a JSON Schema constrained set of claims and evidence IDs; the app validates the references and adds visible evidence markers before displaying a draft.
+6. Optionally asks the local model to assess whether each answer claim is supported by its cited passage. This is only a review aid.
+7. Saves questions, filters, retrieval results, gate decisions, latency, and displayed answers in a local PostgreSQL `query_logs` table.
 
-Reviewed PDFs and the manifest go through the local Python pipeline, which writes bronze, silver, and gold JSONL files. PostgreSQL with pgvector stores passage vectors and full-text indexes. The app uses hybrid retrieval by default. Ollama answer generation is optional; evidence-only mode works without an LLM.
+The application and data pipeline run locally. AWS, Databricks, Docker, and a paid model API are not required. The first setup needs internet access for Python packages and the embedding model; subsequent runs use the local model cache. Ollama is optional.
 
-Source PDFs and generated data are intentionally excluded from Git. A new checkout needs reviewed source files under data/raw and matching rows in data/manifest.csv.
+## How the pieces fit together
 
-## Local setup
+```text
+Reviewed PDFs + data/manifest.csv
+                 |
+                 v
+        python -m src.pipeline
+                 |
+     bronze -> silver -> gold chunks
+                 |
+                 v
+       PostgreSQL + pgvector
+                 |
+     shared RetrievalService
+       /                 \
+ Streamlit app         Evaluator
+       |                    |
+ evidence passages     metrics and logs
+       |
+ optional local Ollama draft
+       |
+ optional claim-support estimate
+```
 
-Use Python 3.10 or later. Install the pipeline and hybrid-retrieval dependencies:
+The app and evaluator use the same retrieval service and confidence gate. See [docs/architecture.md](docs/architecture.md) for more detail.
 
-    py -m venv .venv
-    .\.venv\Scripts\Activate.ps1
-    python -m pip install -r requirements-pgvector.txt
+## Project map
 
-PostgreSQL must be installed and running locally. The default connection is postgresql://lawrag:lawrag-local@127.0.0.1:5432/lawrag. If your local role or password differs, set PGVECTOR_DSN in PowerShell before running the database commands:
+| Path | Purpose |
+|---|---|
+| `src/pipeline.py` | Extracts, normalizes, chunks, and checks source documents. |
+| `src/index_pgvector.py` | Embeds changed passages and refreshes the PostgreSQL search index. |
+| `src/retrieval.py` and `src/hybrid_retrieval.py` | Vector, full-text, and hybrid search backends. |
+| `src/section_retrieval.py` | Puts an explicitly requested section from a named Act at the top of retrieval results. |
+| `src/retrieval_service.py` | Shared retrieval, scope checks, confidence gate, and query logging used by the app and evaluator. |
+| `src/comparison_retrieval.py`, `config/comparison_topic_sections.json` | Curated section coverage for explicit comparison questions; keeps mapped provisions together and reports missing topics. |
+| `src/app.py` | Streamlit interface. |
+| `src/answer.py` and `src/groundedness.py` | Optional local Ollama answer and claim-support check. |
+| `src/postgres_store.py`, `migrations/` | PostgreSQL schema, corpus storage, and query logs. |
+| `eval/questions.jsonl` | Reviewed retrieval questions and expected source/section labels. |
+| `eval/run_eval.py` | Retrieval, ranking, abstention, and optional groundedness evaluation. |
+| `eval/calibrate_gate.py` | Helps select a confidence threshold from labeled questions. |
+| `eval/check_regression.py` | Fails when key metrics drop below the recorded baseline tolerance. |
+| `tests/` | Offline unit tests for pipeline, retrieval, logging, and evaluation logic. |
 
-    $env:PGVECTOR_DSN = "postgresql://lawrag:YOUR_PASSWORD@127.0.0.1:5432/lawrag"
+## Requirements
 
-Do not put your real password in a tracked file.
+- Windows PowerShell and Python 3.10 or newer.
+- PostgreSQL running on this computer, with the pgvector extension installed for that PostgreSQL version.
+- Internet access for the first package/model download.
+- Optional: Ollama and a local model for answer drafting and groundedness checks.
 
-## Run the local pipeline
+The raw PDFs and generated `data/processed` files are intentionally not distributed through Git. A new checkout must obtain reviewed source PDFs and place them at the paths listed in `data/manifest.csv`. The manifest template is `data/manifest.example.csv`. Source links and collection rules are in [docs/data-sources.md](docs/data-sources.md).
 
-1. Put reviewed, text-readable PDFs in data/raw.
-2. Check that data/manifest.csv has a row for each file. Keep source IDs, official title, source URL, version, and source_file accurate.
-3. Build the local JSONL stages:
+## First-time setup on Windows
 
-    python -m src.pipeline
+Open PowerShell in the project folder and install the Python dependencies:
 
-The pipeline writes data/processed/bronze_documents.jsonl, silver_documents.jsonl, gold_chunks.jsonl, and a quality report at data/processed/pipeline_quality_report.json. It hashes each source and reuses unchanged extraction, normalization, and chunking results. Empty-text PDF pages are warnings; extraction failures, empty sources, and duplicate passages fail the build and keep the previous stage files intact. Review the quality report before indexing.
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements-pgvector.txt
+```
 
-## Build or refresh hybrid search
+The first use of the embedding model may show a Hugging Face warning about an unauthenticated download. It is normally informational; no token is needed for the current model. A `HF_TOKEN` can help with Hub rate limits.
 
-Run these commands once for a new local database, and again after changing source files or the gold corpus:
+### Connect to PostgreSQL
 
-    python -m src.migrate_postgres
-    python -m src.index_pgvector
+Start the PostgreSQL service. The default connection string is:
 
-The migration creates or updates the local PostgreSQL schema and pgvector extension. The re-embedding command is `python -m src.index_pgvector`: it loads or refreshes vectors and full-text data from gold_chunks.jsonl, reuses saved vectors, and embeds only chunks with changed passage text, heading, chunking version, or embedding model. It also removes passages and documents deleted from the current corpus. Its output reports how many chunks were embedded and reused. Run this command again after rebuilding the pipeline or changing the embedding model. Docker is not needed when using your installed PostgreSQL service.
+```text
+postgresql://lawrag:lawrag-local@127.0.0.1:5432/lawrag
+```
 
-If only application code or evaluation questions changed, you do not need to rerun the source pipeline or rebuild the index.
+The PostgreSQL database and login role must already exist. If you need to create them, open the PostgreSQL SQL Shell or connect with `psql` as your PostgreSQL administrator:
 
-## Start the app
+```powershell
+psql -U postgres -h 127.0.0.1 -p 5432
+```
 
-    streamlit run src/app.py
+Then run the following once (replace the sample password):
 
-By default the app uses hybrid PostgreSQL vector and full-text retrieval and shows evidence without an LLM draft. To use answer generation, install and start Ollama separately, pull a local model, and select it in the app. The model is optional and its response is not automatically treated as legally correct.
+```sql
+CREATE ROLE lawrag LOGIN PASSWORD 'replace-with-a-local-password';
+CREATE DATABASE lawrag OWNER lawrag;
+```
 
-The scope check abstains on recognized IPC/CrPC questions, case-law requests when no judgments are indexed, and amendment or notification requests when the corresponding source is absent. Scope checks and confidence thresholds are corpus safeguards, not legal validation.
+If your role, password, host, port, or database name differs, set the connection string in the current PowerShell window. Do not save a real password in a tracked file:
 
-## Evaluate retrieval and calibrate the gate
+```powershell
+$env:PGVECTOR_DSN = "postgresql://lawrag:YOUR_PASSWORD@127.0.0.1:5432/lawrag"
+```
 
-Run the labeled retrieval evaluation:
+The database server must have pgvector installed. The migrations enable the extension and create the corpus and query-log tables. Apply migrations with:
 
-    python eval/run_eval.py --retrieval-mode hybrid
+```powershell
+python -m src.migrate_postgres
+```
 
-The current 30-question benchmark reports recall@k 1.0, section_hit@k 1.0, and expected-abstention success 1.0. It is a retrieval-only evaluation; it does not verify legal answer correctness or citation support.
+If PostgreSQL reports `password authentication failed`, check `PGVECTOR_DSN` against the role and password configured on your own server. If it reports that the `vector` extension is unavailable, install the matching pgvector extension for that PostgreSQL server before retrying.
 
-Preview the confidence-gate calibration:
+## Prepare and index the corpus
 
-    python eval/calibrate_gate.py --retrieval-mode hybrid
+1. Download reviewed, text-readable PDFs from official sources. The project does not include or automatically download them.
+2. Put each PDF at the `source_file` path in `data/manifest.csv`, usually under `data/raw/`.
+3. Review the manifest's source ID, title, official URL, version/effective date, jurisdiction, and parse notes. Keep statutes and judgments correctly identified.
+4. Build the local text stages:
 
-The saved hybrid calibration uses threshold 0.5. It was selected on the 30-question set with an expected-source/section support proxy of 1.0, abstain precision 1.0, and coverage about 0.53. This proxy is not legal answer precision. To regenerate the config after changing the question set, first inspect the dry-run report, then run:
+   ```powershell
+   python -m src.pipeline
+   ```
 
-    python eval/calibrate_gate.py --retrieval-mode hybrid --write-config
+5. Open `data/processed/pipeline_quality_report.json`. Continue only when `outputs_published` is `true` and `errors` is empty; review warnings and verify affected passages against the official PDFs before indexing.
+6. Build or refresh PostgreSQL search:
 
-The calibration file is config/confidence_thresholds.json and records the question-set hash and metrics. Human review is required for question labels, citations, and legal conclusions.
+   ```powershell
+   python -m src.index_pgvector
+   ```
 
-## Source and version rules
+The first index build converts passages into vectors and may take a few minutes. Later builds reuse vectors for unchanged passages and embed only changed or new passages. Removed source passages are removed from the index. Run the pipeline and indexer again when the source PDFs, manifest, extraction, normalization, or chunking changes. The extractor and normalizer versions invalidate cached stages when their behavior changes. Code-only changes and evaluation-question changes do not require reprocessing or re-embedding.
 
-- Prefer official India Code, e-Gazette, and court sources.
-- Preserve the original file, source URL, checksum, retrieval date, source version, and parse warnings.
-- Keep statutes distinct from judgments. Tag judgments by the law they interpret, especially where they concern IPC, CrPC, or the Indian Evidence Act.
-- Check commencement, amendments, and later cases against official sources on each corpus refresh.
-- Do not include commercial headnotes or third-party annotations in the source corpus.
-- Do not put real client facts or private case files in this demo.
+## Start the application
+
+With PostgreSQL running and the corpus indexed:
+
+```powershell
+streamlit run src/app.py
+```
+
+The app opens in your browser. Enter a question and choose **Search sources**. For a useful first query, try:
+
+> Under the Bharatiya Nyaya Sanhita, what distinguishes theft, snatching, and robbery? Explain the key elements and punishments, citing the relevant sections from the supplied sources.
+
+By default, the app returns retrieved evidence without an LLM-generated draft. Review the passage text and official-source link yourself. For mapped comparisons such as theft, snatching, and robbery under the BNS, the service retrieves sections 303, 304, and 309 together. It reports missing mapped topics and suppresses a generated comparison when coverage is incomplete. Extend the reviewed mapping in `config/comparison_topic_sections.json` when adding another supported comparison.
+
+### Optional Ollama answer generation
+
+Install and start Ollama separately, then download a model. For example:
+
+```powershell
+ollama pull qwen3.5:4b
+```
+
+In the app, enable **Generate an answer with local Ollama** and select the installed model. This model runs on your computer; it may be slow or produce an unusable draft. If evidence markers are missing or invalid, the app omits the draft and leaves the source passages available.
+
+The additional **Check whether cited passages support each claim** option sends a second request to Ollama. Its output is an estimate, not legal validation. You can use evidence-only search without installing Ollama.
+
+## Evaluate retrieval
+
+The checked-in `eval/questions.jsonl` file has one JSON object per line. A question can include expected source IDs, expected section numbers, and whether the correct behavior is to abstain. Review these labels whenever the corpus changes.
+
+Run the hybrid evaluation:
+
+```powershell
+python eval/run_eval.py --retrieval-mode hybrid
+```
+
+The report includes:
+
+- `recall_at_k`: share of in-scope questions where an expected source appears in the top results.
+- `mrr_at_k`: ranking quality based on where the first expected source appears.
+- `section_hit_at_k`: share of section-labeled questions where **all** expected source/section pairs are retrieved.
+- `expected_section_recall_at_k`: average share of expected source/section pairs retrieved for each section-labeled question.
+- `any_expected_section_hit_at_k`: diagnostic only; it is 1 when at least one expected section is found, even if others are missing.
+- `abstain_precision`: among questions the gate abstained on, the share labeled as expected abstentions.
+- `confidence_gate_abstention_rate_for_expected_abstentions`: share of labeled abstention questions correctly rejected.
+
+When a question lists multiple expected sections, the strict section-hit score passes only if every labeled section is retrieved. Check `section_failures` in the JSON output for the exact missing section pairs. The calibration script also treats an accepted answer as supported only when every labeled section is present.
+
+These metrics evaluate retrieval and gate behavior on the labeled question set. They do not establish answer correctness, citation support, current-law status, or legal safety.
+
+To review confidence-threshold calibration without writing the config:
+
+```powershell
+python eval/calibrate_gate.py --retrieval-mode hybrid
+```
+
+After reviewing the labels and report, write the selected threshold with:
+
+```powershell
+python eval/calibrate_gate.py --retrieval-mode hybrid --write-config
+```
+
+To include the optional Ollama claim-support estimate in an evaluation:
+
+```powershell
+python eval/run_eval.py --retrieval-mode hybrid --check-groundedness --ollama-model qwen3.5:4b
+```
+
+This takes longer because it generates answers and makes an additional local-model check for accepted questions.
+
+## Record and check a regression baseline
+
+The regression check compares recall, MRR, abstain precision, complete section hit, and expected-section recall. Because section-hit semantics have been tightened, review the latest report and refresh `config/regression_baseline.json` once before relying on regression checks:
+
+```powershell
+python eval/run_eval.py --retrieval-mode hybrid --record-baseline
+```
+
+This records the reviewed result for the current question set. After that, check for metric drops with:
+
+```powershell
+python eval/check_regression.py --tolerance 0.05
+```
+
+The check compares recall, MRR, abstain precision, complete section hit, and expected-section recall with the baseline. It allows an absolute drop of at most 0.05 and requires the same question-set hash and `top_k`. If you intentionally change questions or labels, review the change and capture a new baseline explicitly.
+
+The regression command needs the same gold corpus, question set, and PostgreSQL/pgvector index. This repository excludes generated corpus files, so a hosted CI runner must be provisioned with those same inputs and a PostgreSQL service before it can run the check.
+
+Run the offline unit tests with Python's built-in test runner:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+## Query logs and privacy
+
+Hybrid and pgvector app/evaluator queries are saved in your local PostgreSQL `query_logs` table. Logs include raw question text, filters, retrieved passage IDs and scores, retriever, gate decision, latency, displayed answer, and any groundedness result. Avoid entering client names, private case facts, or other sensitive information.
+
+To inspect recent entries in `psql`:
+
+```sql
+SELECT created_at, query_origin, query_text, retrieved_chunk_ids,
+       retriever_used, gate_decision, retrieval_latency_ms,
+       answer_generated, groundedness
+FROM query_logs
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+To clear logs when they are no longer needed, connect to the project database and run:
+
+```sql
+DELETE FROM query_logs;
+```
+
+## Legal source and version rules
+
+- Prefer official India Code, e-Gazette, Ministry, and court sources.
+- Record each source's URL, version/effective date, retrieval date, checksum, rights status, and parsing warnings.
+- Check commencement, amendments, state notifications, savings provisions, and later judgments separately.
+- Keep judgments distinct from statutes and record which law a judgment interprets; a judgment about an earlier code may not answer a question about the current code.
+- Do not index commercial headnotes or third-party annotations without permission.
+- Verify every material conclusion against current official sources. This prototype may omit relevant law and is not legal advice.

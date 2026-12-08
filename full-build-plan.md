@@ -90,13 +90,15 @@ For each representative query, inspect the retrieved passage, official-source li
 
 Exit check: no unsupported legal conclusion is presented as verified. If local generation is unreliable, keep evidence-only mode.
 
-### Phase 6 — Run the app locally
+### Phase 6 — Run and monitor the local app
 
 Start the interface with:
 
     streamlit run src/app.py
 
-PostgreSQL must be running and indexed. Ollama is optional. Keep the app local and do not expose private corpus files or case facts.
+PostgreSQL must be running and indexed. Ollama is optional. The shared retrieval service records each hybrid/pgvector query, filters, retrieved chunk IDs and scores, gate decision, latency, displayed answer, and optional groundedness result in the local `query_logs` table. Avoid private client details.
+
+Evidence-marker validation remains enabled for generated drafts. The optional claim-support check asks local Ollama to assess whether each answer claim is supported by its cited passages; treat this only as a review signal. The evaluator reports recall@k, MRR, section hit, abstain precision, and expected-abstention success. Record a reviewed hybrid baseline with `python eval/run_eval.py --retrieval-mode hybrid --record-baseline`, then run `python eval/check_regression.py --tolerance 0.05` to detect regressions. This check needs the same reviewed question set, corpus, and local PostgreSQL/pgvector database.
 
 ## Routine commands
 

@@ -53,7 +53,7 @@ def has_expected_evidence(question: dict[str, Any], results: list[dict[str, Any]
         (str(row.get("source_document_id", "")), str(row.get("section_number", "")))
         for row in results
     }
-    return bool(expected_pairs & found_pairs)
+    return expected_pairs.issubset(found_pairs)
 
 
 def score_threshold(

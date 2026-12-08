@@ -35,6 +35,19 @@ class PipelineIncrementalTests(unittest.TestCase):
         path.write_text(content, encoding="utf-8")
         return path
 
+    def test_pdf_cleaner_removes_running_section_heading_and_separators(self) -> None:
+        text = (
+            "and for When police\nmay arrest\nwithout\nwarrant.\n"
+            "---\n____\nwhich he is, under any law relating to extradition."
+        )
+
+        cleaned = pipeline._clean_pdf_page_text(text)
+
+        self.assertNotIn("When police", cleaned)
+        self.assertNotIn("---", cleaned)
+        self.assertNotIn("____", cleaned)
+        self.assertIn("which he is, under any law relating to extradition.", cleaned)
+
     def test_unchanged_files_are_reused_and_changed_file_reprocessed(self) -> None:
         first = self.source("one.txt", "Section 1\nFirst legal rule.")
         second = self.source("two.txt", "Section 2\nSecond legal rule.")

@@ -1,0 +1,15 @@
+{
+  "questions": 31,
+  "retrieval_backend": "hybrid",
+  "top_k": 5,
+  "recall_at_k": 1.0,
+  "mrr_at_k": 1.0,
+  "section_hit_at_k": 1.0,
+  "expected_section_recall_at_k": 1.0,
+  "abstain_precision": 1.0,
+  "confidence_gate_abstention_rate_for_expected_abstentions": 1.0,
+  "baseline_recorded_at_utc": "2026-12-06T20:01:07.665828+00:00",
+  "questions_path": "C:\\z\\LAW\\eval\\questions.jsonl",
+  "questions_sha256": "74ecd05a62d628cac5917db45fa6b1163cbb988b7397f2de7e13df8b65cd03d3",
+  "baseline_note": "Recorded explicitly with --record-baseline after human review."
+}

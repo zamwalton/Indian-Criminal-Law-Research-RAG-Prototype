@@ -29,7 +29,7 @@ class CalibrateGateTests(unittest.TestCase):
         questions = load_jsonl(DEFAULT_QUESTIONS)
         categories = {question_scope_category(row) for row in questions}
 
-        self.assertEqual(len(questions), 30)
+        self.assertGreaterEqual(len(questions), 30)
         self.assertEqual(categories, {"in_scope", "near_scope", "out_of_scope"})
 
     def test_threshold_metrics_measure_support_abstentions_and_coverage(self) -> None:

@@ -23,6 +23,6 @@ Official update and case-law sources:
 5. For every judgment, record the statutes interpreted and tag older-code cases as legacy authorities.
 6. Exclude reporter headnotes, commercial annotations, and any third-party content unless separate permission is established.
 
-## Current collection status
+## New-checkout and local collection status
 
-No source files have been placed into `data/raw/` yet. The execution environment could not resolve `www.indiacode.nic.in` when attempting direct downloads. The MHA page provides alternate official PDF links, and the download helper now uses those links. The project contains source links and ingestion tooling, not copies of the acts. Record retrieval dates and hashes in the manifest after downloading.
+The repository includes the manifest and official source links, but raw PDFs are intentionally excluded from Git. A new checkout must download and review each source separately, then save it at the `source_file` path in `data/manifest.csv` (normally under `data/raw/`). The starter manifest lists the BNS, BNSS, and BSA Gazette copies; verify each source's version, commencement, and later amendments before relying on it. The pipeline does not fetch PDFs automatically. Record retrieval dates and checksums in the manifest after downloading.

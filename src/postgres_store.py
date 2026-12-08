@@ -173,6 +173,86 @@ class PostgresStore:
         """Open a psycopg connection to the configured local PostgreSQL instance."""
         return self._psycopg.connect(self.dsn)
 
+    def create_query_log(
+        self,
+        *,
+        query: str,
+        filters: dict[str, Any],
+        ranked_chunks: list[dict[str, Any]],
+        retriever_used: str,
+        gate_decision: str,
+        gate_threshold: float,
+        retrieval_latency_ms: float,
+        query_origin: str = "app",
+    ) -> int:
+        """Persist one query, its retrieval result, and the confidence-gate decision."""
+        scores = [
+            {
+                "chunk_id": str(row.get("chunk_id") or ""),
+                "score": float(row.get("retrieval_score", 0.0)),
+            }
+            for row in ranked_chunks
+        ]
+        with self.connect() as connection:
+            row = connection.execute(
+                """INSERT INTO query_logs (
+                       query_origin, query_text, filters, retrieved_chunk_ids,
+                       retrieval_scores, retriever_used, gate_decision, gate_threshold,
+                       retrieval_latency_ms
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                   RETURNING query_log_id""",
+                (
+                    query_origin,
+                    query,
+                    self._Jsonb(filters),
+                    [str(item.get("chunk_id") or "") for item in ranked_chunks],
+                    self._Jsonb(scores),
+                    retriever_used,
+                    gate_decision,
+                    float(gate_threshold),
+                    max(float(retrieval_latency_ms), 0.0),
+                ),
+            ).fetchone()
+        if not row:
+            raise RuntimeError("PostgreSQL did not return the query log ID.")
+        return int(row[0])
+
+    def complete_query_log(
+        self,
+        query_log_id: int,
+        *,
+        answer: str | None,
+        generated: bool,
+        model: str | None,
+        answer_latency_ms: float,
+        groundedness: dict[str, Any] | None = None,
+        warning: str | None = None,
+    ) -> None:
+        """Attach the displayed answer and optional groundedness result to a query log."""
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """UPDATE query_logs SET
+                       answer_text = %s,
+                       answer_generated = %s,
+                       answer_model = %s,
+                       answer_latency_ms = %s,
+                       groundedness = %s,
+                       answer_warning = %s
+                   WHERE query_log_id = %s""",
+                (
+                    answer,
+                    bool(generated),
+                    model,
+                    max(float(answer_latency_ms), 0.0),
+                    self._Jsonb(groundedness) if groundedness is not None else None,
+                    warning,
+                    query_log_id,
+                ),
+            )
+            updated_rows = cursor.rowcount
+        if updated_rows != 1:
+            raise RuntimeError(f"Query log {query_log_id} was not found when saving its answer.")
+
     def migrate(self) -> list[str]:
         """Apply each numbered SQL migration once and return newly applied versions."""
         migration_files = sorted(self.migrations_dir.glob("[0-9][0-9][0-9]_*.sql"))

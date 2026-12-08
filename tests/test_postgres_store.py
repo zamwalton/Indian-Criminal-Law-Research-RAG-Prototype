@@ -127,6 +127,24 @@ class PostgresStoreRecordTests(unittest.TestCase):
         incremental_migration = migration_path.with_name("002_chunk_text_hash.sql").read_text(encoding="utf-8")
         self.assertIn("chunk_text_sha256", incremental_migration)
 
+    def test_query_log_migration_records_retrieval_and_answer_fields(self) -> None:
+        migration_path = Path(__file__).resolve().parents[1] / "migrations" / "003_query_logs.sql"
+        migration = migration_path.read_text(encoding="utf-8")
+        for required in (
+            "CREATE TABLE IF NOT EXISTS query_logs",
+            "query_text text NOT NULL",
+            "filters jsonb",
+            "retrieved_chunk_ids text[]",
+            "retrieval_scores jsonb",
+            "retriever_used text NOT NULL",
+            "gate_decision text NOT NULL",
+            "retrieval_latency_ms double precision",
+            "answer_text text",
+            "groundedness jsonb",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, migration)
+
 
 if __name__ == "__main__":
     unittest.main()

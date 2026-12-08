@@ -1,0 +1,19 @@
+{
+  "bns-2023": [
+    {
+      "topic": "theft",
+      "aliases": ["theft"],
+      "section_numbers": ["303"]
+    },
+    {
+      "topic": "snatching",
+      "aliases": ["snatching"],
+      "section_numbers": ["304"]
+    },
+    {
+      "topic": "robbery",
+      "aliases": ["robbery"],
+      "section_numbers": ["309"]
+    }
+  ]
+}

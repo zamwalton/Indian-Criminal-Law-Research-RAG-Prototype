@@ -1,47 +1,60 @@
 # RAG Architecture
 
-The project uses one local path from source files to searchable passages.
+The application, source pipeline, PostgreSQL database, embedding model, and optional language model run locally. No AWS, Databricks, Docker, hosted database, or paid model API is needed.
 
-    Reviewed PDFs + data/manifest.csv
-                  |
-                  v
+```text
+Reviewed PDFs + data/manifest.csv
+                 |
+                 v
         python -m src.pipeline
-                  |
-                  v
+                 |
       bronze -> silver -> gold JSONL
-                  |
-                  v
-     PostgreSQL + pgvector index
-                  |
-                  v
-     Local Streamlit research app
-                  |
-                  v
-      Evidence or optional Ollama draft
+                 |
+                 v
+       PostgreSQL + pgvector
+                 |
+        shared RetrievalService
+           /              \
+   Streamlit app         Evaluator
+        |                    |
+ evidence + optional     labeled retrieval
+ Ollama answer/check     and gate metrics
+           \              /
+            local query_logs
+```
 
-## Pipeline stages
+## Ingestion and indexing
 
 - Bronze preserves source metadata, raw extracted text, hashes, and parsing outcomes.
+- PDF extraction works page by page and uses text positions to filter short marginal section labels when the PDF has a side-heading column. It removes the Gazette running header and flags glyphs it could not map. Verify warnings against the official source; extractor and normalizer versions invalidate cached text after these rules change.
 - Silver stores normalized text while retaining provenance and legal metadata.
 - Gold splits statutes by section and judgments into retrievable passages.
-- PostgreSQL stores passage vectors and generated full-text indexes. The app combines vector and full-text rankings with reciprocal rank fusion.
+- `data/processed/pipeline_quality_report.json` reports extraction, chunking, and validation issues. Do not index a failed build.
+- PostgreSQL stores passage vectors and full-text indexes. `src/index_pgvector.py` reuses vectors for unchanged passages and removes stale passages.
 
-## Query path
+## Shared retrieval path
 
-1. The app checks whether the question asks for material absent from the indexed corpus.
-2. Hybrid retrieval searches PostgreSQL vectors and full text, applying a named-law filter when one is explicit.
-3. The confidence gate uses the threshold for the selected retrieval backend.
-4. Accepted evidence is shown directly. If local generation is enabled, Ollama receives the retrieved passages and the app checks the draft for evidence markers before displaying it.
-5. If scope or confidence checks fail, the app abstains and explains the limitation.
+The Streamlit app and evaluator both call `src/retrieval_service.py`; they do not implement separate retrieval or confidence-gate logic.
+
+1. A scope check abstains when the requested material is not represented by the configured corpus.
+2. Hybrid retrieval combines PostgreSQL vector and full-text rankings, with an explicit named-law filter when applicable. If a question names both an Act and section number, the matching section is placed first; the confidence gate still uses ordinary hybrid scores.
+3. Explicit comparison queries can be expanded using `config/comparison_topic_sections.json`; for example, BNS theft, snatching, and robbery map to sections 303, 304, and 309. These reviewed mappings place each provision in the result set and expose missing topics. They do not change the calibrated confidence score, which is computed from ordinary retrieval results.
+4. The confidence gate uses the calibrated hybrid threshold.
+5. Accepted passages are displayed with source metadata and evidence markers. Without generation enabled, the app remains evidence-only. A comparison draft is withheld if one or more mapped topics have no passage in the corpus or do not fit in the requested result count.
+6. Optional local Ollama generation receives retrieved passages and must return claims in a JSON Schema constrained response. For ordinary questions, each claim includes evidence IDs. For mapped comparisons, each claim names a topic and the app attaches that topic's passage marker. Invalid JSON, missing topics, or invalid evidence IDs cause the draft to be omitted.
+7. An optional second Ollama request estimates claim support against cited passages. It does not establish current law or legal correctness.
+8. Query text, filters, ranked passage IDs/scores, retriever, gate decision, latency, and displayed answer are written to PostgreSQL `query_logs`.
 
 ## Evaluation path
 
-The evaluator uses eval/questions.jsonl, the local gold passages, and the selected retrieval backend. It reports source recall, section hit rate, and expected-abstention success. The calibration script sweeps confidence thresholds and records support proxy, abstain precision, and coverage. Neither tool establishes legal answer correctness or current-law status.
+`eval/run_eval.py` reads the labeled `eval/questions.jsonl` and calls the same retrieval service as the app. Its section-hit metric requires every expected source/section pair for a question; it also reports average expected-section recall and a diagnostic for any-section hits. Failed section checks list which labels were missing. The threshold calibration uses the same complete-section requirement in its support proxy. The evaluator also reports source recall@k, MRR@k, abstain precision, and expected-abstention success. With `--check-groundedness`, accepted questions also receive an Ollama answer and a model-estimated claim-support check.
+
+`eval/calibrate_gate.py` compares confidence thresholds on the labeled questions. `eval/check_regression.py` compares hybrid recall, MRR, and abstain precision with an explicitly recorded baseline and exits nonzero when a metric drops past the allowed tolerance. The regression command requires the same question set, gold corpus, and local PostgreSQL/pgvector service. These measurements test retrieval behavior; human review is still needed for labels, sources, citations, and legal answers.
 
 ## Runtime notes
 
 - PostgreSQL is installed and run locally; Docker is not required.
-- The first embedding run downloads the configured SentenceTransformers model. Later runs reuse the local model cache.
-- pgvector indexing reuses stored vectors when the corpus fingerprint is unchanged.
-- Ollama is optional and local. No hosted LLM endpoint is used.
-- Legacy embeddings and lexical modes are development comparisons; hybrid is the primary app and evaluator mode.
+- The first embedding run downloads the configured SentenceTransformers model. Later runs reuse the local model cache and stored vectors.
+- Ollama is optional and local. The default answer model is `qwen2.5:3b` if installed.
+- The project logs raw questions and answers locally. Do not enter private client facts.
+- `embeddings` and `lexical` modes are developer comparisons; hybrid is the primary app and evaluator mode.
