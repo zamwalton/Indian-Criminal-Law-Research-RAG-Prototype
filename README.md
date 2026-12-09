@@ -8,7 +8,7 @@ Educational prototype for searching a reviewed local corpus of Indian criminal-l
 2. Extracts and normalizes their text, then splits it into searchable legal passages.
 3. Stores passages and vectors in local PostgreSQL with pgvector. Hybrid search combines vector similarity with PostgreSQL full-text search.
 4. Applies corpus-scope and confidence checks before showing evidence. Explicit comparison questions can use a curated topic-to-section map to retrieve all mapped provisions together.
-5. Shows the retrieved passages directly. If enabled, a local Ollama model returns a JSON Schema constrained set of claims and evidence IDs; the app validates the references and adds visible evidence markers before displaying a draft.
+5. Shows the retrieved passages directly. BNSS §35 arrest questions use a checked, source-built five-part summary. For other questions, a local Ollama model can optionally return JSON Schema constrained claims and evidence IDs; the app validates the references and adds evidence markers before displaying a draft.
 6. Optionally asks the local model to assess whether each answer claim is supported by its cited passage. This is only a review aid.
 7. Saves questions, filters, retrieval results, gate decisions, latency, and displayed answers in a local PostgreSQL `query_logs` table.
 
@@ -31,11 +31,12 @@ Reviewed PDFs + data/manifest.csv
        /                 \
  Streamlit app         Evaluator
        |                    |
- evidence passages     metrics and logs
-       |
- optional local Ollama draft
-       |
- optional claim-support estimate
+ evidence + answer     metrics and logs
+       |                    |
+ BNSS §35 built        same retrieval/gate
+ from statute; other
+ answers optionally
+ use local Ollama
 ```
 
 The app and evaluator use the same retrieval service and confidence gate. See [docs/architecture.md](docs/architecture.md) for more detail.
@@ -66,7 +67,7 @@ The app and evaluator use the same retrieval service and confidence gate. See [d
 - Internet access for the first package/model download.
 - Optional: Ollama and a local model for answer drafting and groundedness checks.
 
-The raw PDFs and generated `data/processed` files are intentionally not distributed through Git. A new checkout must obtain reviewed source PDFs and place them at the paths listed in `data/manifest.csv`. The manifest template is `data/manifest.example.csv`. Source links and collection rules are in [docs/data-sources.md](docs/data-sources.md).
+The raw PDFs and generated `data/processed` files are intentionally not distributed through Git. A new checkout must obtain reviewed source PDFs and place them at the paths listed in `data/manifest.csv`. The manifest template is `data/manifest.example.csv`. Source links and collection rules are in [docs/data-sources.md](docs/data-sources.md). For a code walkthrough and explanation of how requests flow through the system, see [docs/architecture.md](docs/architecture.md).
 
 ## First-time setup on Windows
 
@@ -159,7 +160,7 @@ ollama pull qwen3.5:4b
 
 In the app, enable **Generate an answer with local Ollama** and select the installed model. This model runs on your computer; it may be slow or produce an unusable draft. If evidence markers are missing or invalid, the app omits the draft and leaves the source passages available.
 
-The additional **Check whether cited passages support each claim** option sends a second request to Ollama. Its output is an estimate, not legal validation. You can use evidence-only search without installing Ollama.
+BNSS §35 arrest questions use a source-built summary and do not depend on Ollama. For other generated answers, the additional **Check whether cited passages support each claim** option sends a second request to Ollama. Its output is an estimate, not legal validation. You can use evidence-only search without installing Ollama.
 
 ## Evaluate retrieval
 

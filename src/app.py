@@ -64,9 +64,8 @@ with st.sidebar:
         "Generate an answer with local Ollama",
         value=False,
         help=(
-            "Uses a model installed in Ollama on this computer for synthesis. Mapped statute comparisons stay "
-            "source-extractive. Exact-section lookups use a structured model draft while the full cited passage "
-            "remains below; if the draft misses required conditions, the app shows the exact section instead. "
+            "Uses a model installed in Ollama on this computer for synthesis of ordinary questions. BNSS section 35 "
+            "arrest summaries and mapped statute comparisons are built from retrieved source text. "
             "No hosted model is called."
         ),
     )

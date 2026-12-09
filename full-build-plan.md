@@ -32,9 +32,12 @@ The core workflow has no cloud, hosted database, hosted embedding API, or hosted
 - PostgreSQL/pgvector migration and hybrid search: implemented.
 - Streamlit evidence viewer and optional Ollama drafting: implemented.
 - Retrieval evaluation and confidence-gate calibration: implemented.
-- Current 30-question hybrid result: source recall 1.0, section hit 1.0, expected-abstention success 1.0.
-- Current hybrid threshold: 0.5, saved in config/confidence_thresholds.json.
+- Hybrid retrieval and the shared app/evaluator service are implemented.
+- BNSS section 35 arrest answers use a source-built summary with clause-completeness checks; they do not depend on an LLM response.
+- The hybrid confidence threshold is configured in config/confidence_thresholds.json. Re-evaluate and recalibrate when the corpus or reviewed question labels change.
 - Human legal review of every answer and citation remains required.
+
+For the detailed architecture, setup, run instructions, and code walkthrough, see README.md and docs/architecture.md. The plan below describes the lifecycle of the project; metrics printed by a previous run are historical and should not be treated as current guarantees.
 
 ## Build phases
 
@@ -76,7 +79,7 @@ Use reviewed examples from in-scope, near-scope, and out-of-scope categories:
     python eval/run_eval.py --retrieval-mode hybrid
     python eval/calibrate_gate.py --retrieval-mode hybrid
 
-The current 30-question run achieves 1.0 source recall, 1.0 section hit, and 1.0 expected-abstention success. Calibration selected a 0.5 threshold with 1.0 expected-source/section support proxy, 1.0 abstain precision, and 0.53 coverage. These metrics assess retrieval behavior only.
+Use the current labeled question set for evaluation. Do not copy old metric values into project status: rerun the evaluator against the current corpus and labels, inspect failures, and have a person review benchmark labels. Metrics assess retrieval behavior only.
 
 After reviewing the dry-run report, write a new backend-specific threshold with:
 
@@ -86,7 +89,7 @@ Exit check: all categories are labeled, selected metrics meet their targets, the
 
 ### Phase 5 — Review answers and citations
 
-For each representative query, inspect the retrieved passage, official-source link, version date, and any generated answer. Check that every answer claim is supported by the cited passage and that later amendments or cases have been checked separately.
+For each representative query, inspect the retrieved passage, official-source link, version date, and displayed answer. BNSS section 35 arrest summaries are built from retrieved source text; ordinary Ollama drafts remain model-generated. Check every displayed point against its source and check later amendments or cases separately.
 
 Exit check: no unsupported legal conclusion is presented as verified. If local generation is unreliable, keep evidence-only mode.
 
