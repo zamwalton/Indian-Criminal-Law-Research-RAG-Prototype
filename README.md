@@ -41,6 +41,14 @@ Reviewed PDFs + data/manifest.csv
 
 The app and evaluator use the same retrieval service and confidence gate. See [docs/architecture.md](docs/architecture.md) for more detail.
 
+## App preview
+
+The screenshot below shows the app displaying an answer with its retrieved legal evidence and source metadata.
+
+![Indian Criminal Law Research Assistant app screenshot](previews/app-screenshot.png)
+
+Watch the [screen recording of the app workflow](previews/Recording%202026-12-10%20220636.mp4) to see a search and evidence review in action. The complete three-page preview is also available as a [PDF](previews/Indian%20Criminal%20Law%20Research%20Assistant.pdf).
+
 ## Project map
 
 | Path | Purpose |
